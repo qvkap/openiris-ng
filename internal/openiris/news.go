@@ -179,7 +179,7 @@ func postNewsItem(bot *telego.Bot, cfg newsConfig, item rssItem) bool {
 		}
 	}
 
-	if cfg.XMPPEnabled && globalXMPPClient != nil {
+	if cfg.XMPPEnabled && globalXMPPClient != nil && tgSuccess {
 		xmppText := fmt.Sprintf("📰 #news %s\n\n%s\n\n%s", title, desc, link)
 		if err := globalXMPPClient.SendRoom(xmppText); err != nil {
 			log.Printf("news: xmpp send failed: %v", err)
