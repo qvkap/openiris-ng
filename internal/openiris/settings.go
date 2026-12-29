@@ -155,7 +155,7 @@ func canUseCommand(bot *telego.Bot, msg *telego.Message, commandKey string) bool
 		sendMsg(bot, msg.Chat.ID, "🚫 | Эта команда отключена в настройках чата.")
 		return false
 	}
-	sendMsg(bot, msg.Chat.ID, fmt.Sprintf("🚫 | Для этой команды нужен ранг не ниже: %s.", ranks[minRank]))
+	sendMsg(bot, msg.Chat.ID, fmt.Sprintf("🚫 | Для этой команды нужен ранг не ниже: %s.", html.EscapeString(irisRankTitle(msg.Chat.ID, minRank))))
 	return false
 }
 
@@ -253,6 +253,7 @@ func renderCommandSettingsText(chatID int64, page int) string {
 		curPage = 1
 	}
 	var b strings.Builder
+	theme, _ := loadIrisTheme(db, chatID)
 	b.WriteString(fmt.Sprintf("🎛 <b>Права команд</b>\n\nСтраница %d/%d\n\n", curPage, totalPages))
 	for _, cmd := range commandsCatalog[offset:min(offset+perPage, total)] {
 		enabled, minRank := getCommandSetting(chatID, cmd.Key)
@@ -261,7 +262,7 @@ func renderCommandSettingsText(chatID int64, page int) string {
 			state = "❌"
 		}
 		b.WriteString(fmt.Sprintf("%s <b>%s</b>\n", state, cmd.Title))
-		b.WriteString(fmt.Sprintf("Модуль: %s | Мин. ранг: %s\n", moduleCatalogByKey[cmd.Module].Title, ranks[minRank]))
+		b.WriteString(fmt.Sprintf("Модуль: %s | Мин. ранг: %s\n", moduleCatalogByKey[cmd.Module].Title, html.EscapeString(theme.rankForms(minRank).I)))
 		b.WriteString(fmt.Sprintf("<i>%s</i>\n\n", cmd.Description))
 	}
 	return strings.TrimSpace(b.String())
@@ -274,7 +275,7 @@ func renderCommandDetailText(chatID int64, commandKey string) string {
 	if !enabled {
 		state = "выключена"
 	}
-	return fmt.Sprintf("🎚 <b>%s</b>\n\nМодуль: %s\nСостояние: %s\nМин. ранг: %s\n\n<i>%s</i>", cmd.Title, moduleCatalogByKey[cmd.Module].Title, state, ranks[minRank], cmd.Description)
+	return fmt.Sprintf("🎚 <b>%s</b>\n\nМодуль: %s\nСостояние: %s\nМин. ранг: %s\n\n<i>%s</i>", cmd.Title, moduleCatalogByKey[cmd.Module].Title, state, html.EscapeString(irisRankTitle(chatID, minRank)), cmd.Description)
 }
 
 func renderMiscSettingsText(chatID int64) string {

@@ -308,6 +308,7 @@ func handleXMPPMessage(msg xmppIncoming) {
 		return
 
 	case textLow == "кто админ":
+		theme, _ := loadIrisTheme(db, chatID)
 		rows, err := db.Query("SELECT COALESCE(NULLIF(nickname,''), NULLIF(first_name,''), username), rank FROM users WHERE chat_id = ? AND rank > 0 ORDER BY rank DESC", chatID)
 		if err != nil {
 			return
@@ -318,7 +319,7 @@ func handleXMPPMessage(msg xmppIncoming) {
 			var name string
 			var r int
 			if rows.Scan(&name, &r) == nil {
-				lines = append(lines, fmt.Sprintf("• %s — %s", name, ranks[r]))
+				lines = append(lines, fmt.Sprintf("• %s — %s", name, theme.rankForms(r).I))
 			}
 		}
 		if len(lines) == 0 {
@@ -392,7 +393,7 @@ func handleXMPPMessage(msg xmppIncoming) {
 		}
 		ensureUserRecord(targetID, chatID, targetName, targetName)
 		_, _ = db.Exec("UPDATE users SET rank = ? WHERE user_id = ? AND chat_id = ?", newRank, targetID, chatID)
-		xmppReply(fmt.Sprintf("✅ | Ранг %s изменён на %s (%d).", targetName, ranks[newRank], newRank))
+		xmppReply(fmt.Sprintf("✅ | Ранг %s изменён на %s (%d).", targetName, irisRankTitle(chatID, newRank), newRank))
 		return
 
 	case cmd == "+командарп" && len(parts) >= 3:

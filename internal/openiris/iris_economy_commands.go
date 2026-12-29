@@ -449,11 +449,20 @@ func sendIrisMarketChart(bot *telego.Bot, msg *telego.Message, days int) error {
 	default:
 		return errors.New("генератор графиков занят, попробуйте позже")
 	}
+	palette := irisChartColors(irisEconomyChat(msg))
+	regular, bold, err := quoteFontFaces(14)
+	if err != nil {
+		return err
+	}
+	defer regular.Close()
+	defer bold.Close()
 	dc := gg.NewContext(760, 420)
-	dc.SetRGB(0.97, 0.98, 0.99)
+	dc.SetFontFace(bold)
+	dc.SetHexColor(palette.Background)
 	dc.Clear()
-	dc.SetRGB(0.15, 0.2, 0.25)
+	dc.SetHexColor(palette.Text)
 	dc.DrawStringAnchored("OpenIris local gold / coins - daily VWAP", 380, 30, 0.5, 0.5)
+	dc.SetFontFace(regular)
 	maxPrice := prices[0]
 	for _, price := range prices {
 		maxPrice = max(maxPrice, price)
@@ -465,7 +474,7 @@ func sendIrisMarketChart(bot *telego.Bot, msg *telego.Message, days int) error {
 	dc.DrawStringAnchored(fmt.Sprintf("%.2f", maxPrice), 35, 70, 0.5, 0.5)
 	dc.DrawStringAnchored(dates[0], 110, 385, 0.5, 0.5)
 	dc.DrawStringAnchored(dates[len(dates)-1], 650, 385, 0.5, 0.5)
-	dc.SetRGB(0.15, 0.5, 0.9)
+	dc.SetHexColor(palette.Accent)
 	for i, price := range prices {
 		x := 70 + float64(i)*640/float64(max(1, len(prices)-1))
 		y := 350 - price/maxPrice*270

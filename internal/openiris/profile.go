@@ -137,13 +137,11 @@ func renderProfileText(chatID int64, target profileTarget, data profileData) str
 		profileName += " 🆘 <b>Локальная SCAM-отметка:</b> " + html.EscapeString(reason)
 	}
 
-	rankText := "👤 Участник"
-	if value, ok := ranks[int(data.rank)]; ok {
-		rankText = value
-	}
+	theme, _ := loadIrisTheme(db, chatID)
+	rankText := html.EscapeString(theme.rankForms(int(data.rank)).I)
 	activity := getUserActivitySummary(target.id, chatID)
 
-	output := fmt.Sprintf("👤 <b>Досье:</b> %s%s\n🎖 <b>Ранг:</b> %s%s%s%s\n", profileName, vipTag, rankText, clanText, clubText, spouseText)
+	output := fmt.Sprintf("👤 <b>Досье:</b> %s%s\n🎖 <b>%s:</b> %s%s%s%s\n", profileName, vipTag, html.EscapeString(theme.Names["ранг"].I), rankText, clanText, clubText, spouseText)
 	if data.joinDate.Valid {
 		output += fmt.Sprintf("📅 <b>В чате с:</b> %s\n", data.joinDate.String)
 	}
@@ -226,7 +224,11 @@ func handleViewDescription(bot *telego.Bot, msg *telego.Message, parts []string)
 }
 
 func handleAdminList(bot *telego.Bot, msg *telego.Message) {
-	rows, _ := db.Query("SELECT user_id, rank FROM users WHERE chat_id = ? AND rank > 0 ORDER BY rank DESC", msg.Chat.ID)
+	rows, err := db.Query("SELECT user_id, rank FROM users WHERE chat_id = ? AND rank > 0 ORDER BY rank DESC", msg.Chat.ID)
+	if err != nil {
+		sendMsgPlain(bot, msg.Chat.ID, "❌ | Не удалось загрузить список модераторов.")
+		return
+	}
 	defer rows.Close()
 	gAdmins, has := make(map[int][]string), false
 	fallbacks := map[int64]string{}
@@ -250,6 +252,7 @@ func handleAdminList(bot *telego.Bot, msg *telego.Message) {
 			}{uid: uid, rank: r})
 		}
 	}
+	rows.Close()
 	if !has {
 		sendMsg(bot, msg.Chat.ID, "🤷‍♂️ | Админов в базе пока нет.")
 		return
@@ -269,9 +272,10 @@ func handleAdminList(bot *telego.Bot, msg *telego.Message) {
 			}
 		}
 	}
-	out := "🛡 <b>Администрация группы:</b>\n\n"
+	theme, _ := loadIrisTheme(db, msg.Chat.ID)
+	out := fmt.Sprintf("%s <b>%s:</b>\n\n", html.EscapeString(theme.Icon), html.EscapeString(theme.Names["должность"].MN))
 	for _, r := range keys {
-		out += fmt.Sprintf("<b>%s:</b>\n", ranks[r])
+		out += fmt.Sprintf("<b>%s:</b>\n", html.EscapeString(theme.rankForms(r).MN))
 		for _, n := range gAdmins[r] {
 			out += fmt.Sprintf("• %s\n", n)
 		}
@@ -483,7 +487,7 @@ func handleGiveRank(bot *telego.Bot, msg *telego.Message, parts []string) {
 	}
 	ensureUserRecord(tID, msg.Chat.ID, msg.ReplyToMessage.From.Username, buildDisplayName(msg.ReplyToMessage.From.FirstName, msg.ReplyToMessage.From.LastName, msg.ReplyToMessage.From.Username))
 	db.Exec("UPDATE users SET rank = ? WHERE user_id = ? AND chat_id = ?", nRank, tID, msg.Chat.ID)
-	sendMsg(bot, msg.Chat.ID, fmt.Sprintf("✅ | Выдан ранг: <b>%s</b>", ranks[nRank]))
+	sendMsg(bot, msg.Chat.ID, fmt.Sprintf("✅ | Выдан ранг: <b>%s</b>", html.EscapeString(irisRankTitle(msg.Chat.ID, nRank))))
 }
 
 func handleVIP(bot *telego.Bot, msg *telego.Message, textLow string) {

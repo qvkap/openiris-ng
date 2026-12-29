@@ -137,6 +137,6 @@ func handleIrisRoles(bot *telego.Bot, msg *telego.Message, text, key string) err
 	if err := recordIrisRank(msg.Chat.ID, targetID, msg.From.ID, old, desired); err != nil {
 		return err
 	}
-	sendMsg(bot, msg.Chat.ID, fmt.Sprintf("🎖 | %s: %s → %s", getMention(targetID, member.MemberUser().FirstName), html.EscapeString(ranks[old]), html.EscapeString(ranks[desired])))
+	sendMsg(bot, msg.Chat.ID, fmt.Sprintf("🎖 | %s: %s → %s", getMention(targetID, member.MemberUser().FirstName), html.EscapeString(irisRankTitle(msg.Chat.ID, old)), html.EscapeString(irisRankTitle(msg.Chat.ID, desired))))
 	return nil
 }

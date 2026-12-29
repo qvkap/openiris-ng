@@ -49,6 +49,8 @@ func registerIrisCommands() {
 		commandMeta{Key: "awards_manage", Module: "awards", Title: "управление наградами", DefaultRank: 4},
 		commandMeta{Key: "quote", Module: "quotes", Title: "цитата", DefaultRank: 0},
 		commandMeta{Key: "quote_color", Module: "quotes", Title: "цвет цитат", DefaultRank: 0},
+		commandMeta{Key: "themes", Module: "moderation", Title: "темы", DefaultRank: 5},
+		commandMeta{Key: "themes_view", Module: "moderation", Title: "просмотр тем", DefaultRank: 0},
 	)
 }
 
@@ -88,6 +90,8 @@ func irisExtensionKey(text string) string {
 	line, _, _ := strings.Cut(strings.ToLower(text), "\n")
 	line = strings.TrimSpace(line)
 	switch {
+	case irisThemeCommandKey(text) != "":
+		return irisThemeCommandKey(text)
 	case irisStarts(line, "q", "цитата"):
 		return "quote"
 	case irisStarts(line, "qcolor"):
@@ -186,6 +190,8 @@ func handleIrisExtension(bot *telego.Bot, msg *telego.Message, text string) bool
 	}
 	var err error
 	switch key {
+	case "themes", "themes_view":
+		err = handleIrisThemes(bot, msg, text)
 	case "quote", "quote_color", "quote_privacy":
 		err = handleQuote(bot, msg, text, key)
 	case "awards_give", "awards_view", "awards_remove", "awards_manage":

@@ -173,7 +173,7 @@ func getDisplayNames(chatID int64, fallbacks map[int64]string) map[int64]string 
 
 	rows, err := db.Query(
 		fmt.Sprintf(
-			"SELECT user_id, nickname, first_name, username FROM users WHERE chat_id = ? AND user_id IN (%s)",
+			"SELECT user_id, nickname, first_name, username, COALESCE(is_vip,0), vip_emoji FROM users WHERE chat_id = ? AND user_id IN (%s)",
 			strings.Join(placeholders, ", "),
 		),
 		args...,
@@ -185,17 +185,22 @@ func getDisplayNames(chatID int64, fallbacks map[int64]string) map[int64]string 
 
 	for rows.Next() {
 		var userID int64
-		var nick, firstName, username sql.NullString
-		if rows.Scan(&userID, &nick, &firstName, &username) != nil {
+		var nick, firstName, username, emoji sql.NullString
+		var vip bool
+		if rows.Scan(&userID, &nick, &firstName, &username, &vip, &emoji) != nil {
 			continue
 		}
 		switch {
 		case nick.Valid && nick.String != "":
-			names[userID] = displayNameWithVIP(userID, chatID, nick.String)
+			names[userID] = nick.String
 		case firstName.Valid && firstName.String != "":
-			names[userID] = displayNameWithVIP(userID, chatID, firstName.String)
+			names[userID] = firstName.String
 		case username.Valid && username.String != "":
-			names[userID] = displayNameWithVIP(userID, chatID, username.String)
+			names[userID] = username.String
+		}
+		// Do not issue a second query while rows holds the SQLite connection.
+		if vip && emoji.Valid && emoji.String != "" && names[userID] != "" {
+			names[userID] = emoji.String + " " + names[userID]
 		}
 	}
 

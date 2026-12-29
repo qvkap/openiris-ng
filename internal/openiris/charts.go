@@ -24,8 +24,16 @@ func generateActivityChart(userID int64, chatID int64) ([]byte, error) {
 		Padding = 72
 	)
 
+	palette := irisChartColors(chatID)
+	regular, bold, err := quoteFontFaces(14)
+	if err != nil {
+		return nil, err
+	}
+	defer regular.Close()
+	defer bold.Close()
 	dc := gg.NewContext(W, H)
-	dc.SetRGB(0.97, 0.98, 0.99)
+	dc.SetFontFace(regular)
+	dc.SetHexColor(palette.Background)
 	dc.Clear()
 
 	now := time.Now()
@@ -60,29 +68,31 @@ func generateActivityChart(userID int64, chatID int64) ([]byte, error) {
 		}
 	}
 
-	dc.SetRGB(0.14, 0.17, 0.22)
+	dc.SetHexColor(palette.Text)
+	dc.SetFontFace(bold)
 	dc.DrawStringAnchored("Активность за последние 10 дней", float64(W)/2, 28, 0.5, 0.5)
-	dc.SetRGB(0.36, 0.42, 0.49)
+	dc.SetFontFace(regular)
+	dc.SetHexColor(palette.Muted)
 	dc.DrawStringAnchored(
 		fmt.Sprintf("Период: %s - %s | Всего сообщений: %d | Лучший день: %d",
 			start.Format("02.01"), now.Format("02.01"), total, best),
 		float64(W)/2, 48, 0.5, 0.5,
 	)
 
-	dc.SetRGB(0.88, 0.91, 0.95)
+	dc.SetHexColor(palette.Panel)
 	dc.DrawRoundedRectangle(float64(Padding)-18, 62, float64(W-2*Padding+36), float64(H-Padding-42), 16)
 	dc.Fill()
 
-	dc.SetRGB(0.80, 0.84, 0.89)
+	dc.SetHexColor(palette.Grid)
 	dc.SetLineWidth(1)
 	for i := 0; i <= 5; i++ {
 		y := float64(H-Padding) - float64(i)*float64(H-2*Padding)/5
 		dc.DrawLine(Padding, y, float64(W-Padding), y)
 		dc.Stroke()
 		label := int(float64(maxCount) * float64(i) / 5)
-		dc.SetRGB(0.45, 0.49, 0.55)
+		dc.SetHexColor(palette.Muted)
 		dc.DrawStringAnchored(fmt.Sprintf("%d", label), Padding-24, y, 0.5, 0.5)
-		dc.SetRGB(0.80, 0.84, 0.89)
+		dc.SetHexColor(palette.Grid)
 	}
 	for i := 0; i < len(counts); i++ {
 		x := float64(Padding) + float64(i)*float64(W-2*Padding)/9
@@ -90,7 +100,7 @@ func generateActivityChart(userID int64, chatID int64) ([]byte, error) {
 		dc.Stroke()
 	}
 
-	dc.SetRGBA(0.16, 0.56, 0.91, 0.18)
+	dc.SetHexColor(palette.Accent + "2e")
 	dc.MoveTo(float64(Padding), float64(H-Padding))
 	for i := 0; i < len(counts); i++ {
 		x := float64(Padding) + float64(i)*float64(W-2*Padding)/9
@@ -101,7 +111,7 @@ func generateActivityChart(userID int64, chatID int64) ([]byte, error) {
 	dc.ClosePath()
 	dc.Fill()
 
-	dc.SetRGB(0.16, 0.56, 0.91)
+	dc.SetHexColor(palette.Accent)
 	dc.SetLineWidth(4)
 	for i := 0; i < len(counts); i++ {
 		x := float64(Padding) + float64(i)*float64(W-2*Padding)/9
@@ -117,19 +127,19 @@ func generateActivityChart(userID int64, chatID int64) ([]byte, error) {
 	for i := 0; i < len(counts); i++ {
 		x := float64(Padding) + float64(i)*float64(W-2*Padding)/9
 		y := float64(H-Padding) - float64(counts[i])/float64(maxCount)*float64(H-2*Padding)
-		dc.SetRGB(0.16, 0.56, 0.91)
+		dc.SetHexColor(palette.Accent)
 		dc.DrawCircle(x, y, 6)
 		dc.Fill()
-		dc.SetRGB(1, 1, 1)
+		dc.SetHexColor(palette.Background)
 		dc.DrawCircle(x, y, 2.5)
 		dc.Fill()
-		dc.SetRGB(0.22, 0.26, 0.32)
+		dc.SetHexColor(palette.Text)
 		dc.DrawStringAnchored(fmt.Sprintf("%d", counts[i]), x, y-14, 0.5, 0.5)
-		dc.SetRGB(0.42, 0.47, 0.54)
+		dc.SetHexColor(palette.Muted)
 		dc.DrawStringAnchored(dates[i].Format("02.01"), x, float64(H-Padding+18), 0.5, 0.5)
 	}
 
 	var buf bytes.Buffer
-	err := dc.EncodePNG(&buf)
+	err = dc.EncodePNG(&buf)
 	return buf.Bytes(), err
 }

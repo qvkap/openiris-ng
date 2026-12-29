@@ -2,6 +2,7 @@ package openiris
 
 import (
 	"fmt"
+	"html"
 	"strconv"
 	"strings"
 	"time"
@@ -120,7 +121,7 @@ func executeRankPanelAction(bot *telego.Bot, msg *telego.Message, target panelAc
 		return true
 	}
 	db.Exec("UPDATE users SET rank = ? WHERE user_id = ? AND chat_id = ?", value, target.id, msg.Chat.ID)
-	finishPendingAdminPanelAction(bot, msg, fmt.Sprintf("✅ | %s установлен ранг %s.", panelActionMention(target, msg.Chat.ID), ranks[value]))
+	finishPendingAdminPanelAction(bot, msg, fmt.Sprintf("✅ | %s установлен ранг %s.", panelActionMention(target, msg.Chat.ID), html.EscapeString(irisRankTitle(msg.Chat.ID, value))))
 	return true
 }
 
