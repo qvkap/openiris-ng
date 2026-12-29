@@ -7,10 +7,26 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/mymmrac/telego"
+)
+
+const (
+	defaultOpenNetRSSURL = "https://www.opennet.ru/opennews/opennews_all_utf.rss"
+	defaultLORRSSURL     = "https://www.linux.org.ru/section-rss.jsp?section=1"
+)
+
+var (
+	newsTagsParagraphRE = regexp.MustCompile(`(?is)<p[^>]*class=["']?tags["']?[^>]*>.*?</p>`)
+	newsCutLinkRE       = regexp.MustCompile(`(?is)\(\s*<a[^>]*>\s*читать дальше\.\.\.\s*</a>\s*\)`)
+	newsBlockBreakRE    = regexp.MustCompile(`(?is)<\s*(?:br\s*/?|/p\s*|/div\s*|/ul\s*|/ol\s*|/li\s*)>`)
+	newsListItemRE      = regexp.MustCompile(`(?is)<\s*li[^>]*>`)
+	newsHTMLTagRE       = regexp.MustCompile(`(?s)<[^>]+>`)
+	newsMultiNewlineRE  = regexp.MustCompile(`\n{3,}`)
 )
 
 type newsConfig struct {
@@ -19,6 +35,12 @@ type newsConfig struct {
 	PollSeconds int
 	TGThreadID  int
 	XMPPEnabled bool
+}
+
+type newsFeedSource struct {
+	Name string
+	URL  string
+	Host string
 }
 
 type rssFeed struct {
@@ -37,11 +59,39 @@ type rssItem struct {
 func defaultNewsConfig() newsConfig {
 	return newsConfig{
 		Enabled:     false,
-		RSSURL:      "https://www.opennet.ru/opennews/opennews_all_utf.rss",
+		RSSURL:      defaultOpenNetRSSURL,
 		PollSeconds: 300,
 		TGThreadID:  409,
 		XMPPEnabled: true,
 	}
+}
+
+func buildNewsSources(cfg newsConfig) []newsFeedSource {
+	openNetURL := strings.TrimSpace(cfg.RSSURL)
+	if openNetURL == "" {
+		openNetURL = defaultOpenNetRSSURL
+	}
+	sources := []newsFeedSource{
+		{
+			Name: "OpenNET",
+			URL:  openNetURL,
+			Host: extractHost(openNetURL),
+		},
+		{
+			Name: "Linux.org.ru",
+			URL:  defaultLORRSSURL,
+			Host: extractHost(defaultLORRSSURL),
+		},
+	}
+	return sources
+}
+
+func extractHost(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(strings.ToLower(parsed.Hostname()), "www.")
 }
 
 func startNewsWorker(bot *telego.Bot, cfg newsConfig) {
@@ -49,30 +99,43 @@ func startNewsWorker(bot *telego.Bot, cfg newsConfig) {
 		return
 	}
 	if cfg.RSSURL == "" {
-		cfg.RSSURL = "https://www.opennet.ru/opennews/opennews_all_utf.rss"
+		cfg.RSSURL = defaultOpenNetRSSURL
 	}
 	if cfg.PollSeconds <= 0 {
 		cfg.PollSeconds = 300
 	}
 	_, _ = db.Exec(`CREATE TABLE IF NOT EXISTS news_seen (guid TEXT PRIMARY KEY, seen_at TEXT)`)
 
-	go func() {
-		var seenCount int
-		_ = db.QueryRow("SELECT COUNT(*) FROM news_seen").Scan(&seenCount)
-		firstRun := (seenCount == 0)
+	sources := buildNewsSources(cfg)
 
-		log.Printf("news: started rss=%s thread=%d xmpp=%v poll=%ds", cfg.RSSURL, cfg.TGThreadID, cfg.XMPPEnabled, cfg.PollSeconds)
-		checkOpenNetFeed(bot, cfg, firstRun)
+	go func() {
+		for _, source := range sources {
+			log.Printf("news: started source=%s rss=%s thread=%d xmpp=%v poll=%ds", source.Name, source.URL, cfg.TGThreadID, cfg.XMPPEnabled, cfg.PollSeconds)
+			checkNewsFeed(bot, cfg, source, !isFeedSeeded(source))
+		}
 
 		ticker := time.NewTicker(time.Duration(cfg.PollSeconds) * time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
-			checkOpenNetFeed(bot, cfg, false)
+			for _, source := range sources {
+				checkNewsFeed(bot, cfg, source, false)
+			}
 		}
 	}()
 }
 
-func fetchOpenNetFeed(rssURL string) ([]rssItem, error) {
+func isFeedSeeded(source newsFeedSource) bool {
+	if source.Host == "" {
+		var count int
+		_ = db.QueryRow("SELECT COUNT(*) FROM news_seen").Scan(&count)
+		return count > 0
+	}
+	var count int
+	_ = db.QueryRow("SELECT COUNT(*) FROM news_seen WHERE guid LIKE ?", "%"+source.Host+"%").Scan(&count)
+	return count > 0
+}
+
+func fetchNewsFeed(rssURL string) ([]rssItem, error) {
 	req, err := http.NewRequest(http.MethodGet, rssURL, nil)
 	if err != nil {
 		return nil, err
@@ -108,10 +171,10 @@ func markNewsSeen(guid string) {
 	_, _ = db.Exec("INSERT OR IGNORE INTO news_seen (guid, seen_at) VALUES (?, ?)", guid, time.Now().Format(time.RFC3339))
 }
 
-func checkOpenNetFeed(bot *telego.Bot, cfg newsConfig, firstRun bool) {
-	items, err := fetchOpenNetFeed(cfg.RSSURL)
+func checkNewsFeed(bot *telego.Bot, cfg newsConfig, source newsFeedSource, firstRun bool) {
+	items, err := fetchNewsFeed(source.URL)
 	if err != nil {
-		log.Printf("news: rss fetch failed: %v", err)
+		log.Printf("news: rss fetch failed (%s): %v", source.Name, err)
 		return
 	}
 	if len(items) == 0 {
@@ -128,7 +191,7 @@ func checkOpenNetFeed(bot *telego.Bot, cfg newsConfig, firstRun bool) {
 				markNewsSeen(guid)
 			}
 		}
-		log.Printf("news: seeded %d existing items", len(items))
+		log.Printf("news: seeded %d existing items (%s)", len(items), source.Name)
 		return
 	}
 
@@ -141,30 +204,66 @@ func checkOpenNetFeed(bot *telego.Bot, cfg newsConfig, firstRun bool) {
 		if guid == "" || isNewsSeen(guid) {
 			continue
 		}
-		if postNewsItem(bot, cfg, item) {
+		if postNewsItem(bot, cfg, source, item) {
 			markNewsSeen(guid)
 			time.Sleep(2 * time.Second)
 		}
 	}
 }
 
-func postNewsItem(bot *telego.Bot, cfg newsConfig, item rssItem) bool {
-	title := strings.TrimSpace(item.Title)
-	desc := strings.TrimSpace(item.Description)
-	link := strings.TrimSpace(item.Link)
-	if len([]rune(desc)) > 1500 {
-		r := []rune(desc)
-		desc = string(r[:1500]) + "..."
+func cleanNewsDescription(raw string) string {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return ""
 	}
+	if strings.Contains(text, "<") {
+		text = newsTagsParagraphRE.ReplaceAllString(text, "")
+		text = newsCutLinkRE.ReplaceAllString(text, "")
+		text = newsListItemRE.ReplaceAllString(text, "• ")
+		text = newsBlockBreakRE.ReplaceAllString(text, "\n")
+		text = newsHTMLTagRE.ReplaceAllString(text, "")
+	}
+	text = html.UnescapeString(text)
+	text = strings.ReplaceAll(text, "\u00a0", " ")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimSpace(line)
+	}
+	text = strings.Join(lines, "\n")
+	text = newsMultiNewlineRE.ReplaceAllString(text, "\n\n")
+	text = strings.TrimSpace(text)
+	if len([]rune(text)) > 1500 {
+		r := []rune(text)
+		text = string(r[:1500]) + "..."
+	}
+	return text
+}
+
+func postNewsItem(bot *telego.Bot, cfg newsConfig, source newsFeedSource, item rssItem) bool {
+	title := strings.TrimSpace(html.UnescapeString(item.Title))
+	desc := cleanNewsDescription(item.Description)
+	link := strings.TrimSpace(item.Link)
 
 	tgSuccess := true
 	if bot != nil && allowedChatID != 0 {
-		htmlText := fmt.Sprintf(
-			"<b>%s</b>\n\n%s\n\n<a href=\"%s\">OpenNET</a>",
-			html.EscapeString(title),
-			html.EscapeString(desc),
-			html.EscapeString(link),
-		)
+		var htmlText string
+		if desc != "" {
+			htmlText = fmt.Sprintf(
+				"<b>%s</b>\n\n%s\n\n<a href=\"%s\">%s</a>",
+				html.EscapeString(title),
+				html.EscapeString(desc),
+				html.EscapeString(link),
+				html.EscapeString(source.Name),
+			)
+		} else {
+			htmlText = fmt.Sprintf(
+				"<b>%s</b>\n\n<a href=\"%s\">%s</a>",
+				html.EscapeString(title),
+				html.EscapeString(link),
+				html.EscapeString(source.Name),
+			)
+		}
 		params := &telego.SendMessageParams{
 			ChatID:    telego.ChatID{ID: allowedChatID},
 			Text:      htmlText,
@@ -174,20 +273,23 @@ func postNewsItem(bot *telego.Bot, cfg newsConfig, item rssItem) bool {
 			params.MessageThreadID = cfg.TGThreadID
 		}
 		if _, err := bot.SendMessage(params); err != nil {
-			log.Printf("news: tg send failed: %v", err)
+			log.Printf("news: tg send failed (%s): %v", source.Name, err)
 			tgSuccess = false
 		}
 	}
 
 	if cfg.XMPPEnabled && globalXMPPClient != nil && tgSuccess {
-		xmppText := fmt.Sprintf("📰 #news %s\n\n%s\n\n%s", title, desc, link)
+		xmppText := fmt.Sprintf("📰 #news [%s] %s\n\n%s\n\n%s", source.Name, title, desc, link)
+		if desc == "" {
+			xmppText = fmt.Sprintf("📰 #news [%s] %s\n\n%s", source.Name, title, link)
+		}
 		if err := globalXMPPClient.SendRoom(xmppText); err != nil {
-			log.Printf("news: xmpp send failed: %v", err)
+			log.Printf("news: xmpp send failed (%s): %v", source.Name, err)
 		}
 	}
 
 	if tgSuccess {
-		log.Printf("news: posted %s", title)
+		log.Printf("news: posted [%s] %s", source.Name, title)
 	}
 	return tgSuccess
 }
