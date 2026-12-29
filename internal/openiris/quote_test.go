@@ -120,8 +120,6 @@ func TestQuoteHistoryIsolationEditsExpiryAndLimits(t *testing.T) {
 	for _, mutate := range []func(*telego.Message){
 		func(m *telego.Message) { m.Chat.ID = -9 },
 		func(m *telego.Message) { m.MessageThreadID = 9 },
-		func(m *telego.Message) { m.HasProtectedContent = true },
-		func(m *telego.Message) { m.Chat.HasProtectedContent = true },
 		func(m *telego.Message) { m.MessageID = 200 },
 	} {
 		bad := *anchor
@@ -212,8 +210,8 @@ func TestQuoteAttributionMediaAndContext(t *testing.T) {
 		t.Fatal("reply context lost")
 	}
 	msg.ReplyToMessage.HasProtectedContent = true
-	if source := quoteSourceOf(msg, now); source.Context.Text != "" {
-		t.Fatal("protected context leaked")
+	if source := quoteSourceOf(msg, now); source.Context.Text != "контекст" || !source.Context.Protected {
+		t.Fatal("protected context must be usable with protection retained")
 	}
 	if got := quoteCleanText("Привет\u202e\x00\tмир\n😀", 100); got != "Привет мир\n😀" {
 		t.Fatalf("bad sanitization: %q", got)
@@ -394,6 +392,92 @@ func TestQuoteMultipartRouting(t *testing.T) {
 			msg.ReplyToMessage = quoteTestMessage(90, 42, "Проверка цитаты", now)
 			if !dispatchIrisText(bot, msg, tc.text) || calls != 1 {
 				t.Fatalf("routing failed calls=%d", calls)
+			}
+		})
+	}
+}
+
+func TestQuoteProtectedContentRendersAndPreservesProtection(t *testing.T) {
+	for _, tc := range []struct {
+		name, text, method string
+		protect            bool
+		setup              func(*telego.Message, time.Time)
+	}{
+		{"ordinary", "q", "sendSticker", false, nil},
+		{"protected-message", "q", "sendSticker", true, func(msg *telego.Message, now time.Time) {
+			msg.ReplyToMessage.HasProtectedContent = true
+		}},
+		{"protected-chat", "q p", "sendPhoto", true, func(msg *telego.Message, now time.Time) {
+			msg.Chat.HasProtectedContent = true
+		}},
+		{"protected-anchor-chat", "q i", "sendDocument", true, func(msg *telego.Message, now time.Time) {
+			msg.ReplyToMessage.Chat.HasProtectedContent = true
+		}},
+		{"protected-cached-message", "q 2", "sendSticker", true, func(msg *telego.Message, now time.Time) {
+			later := quoteTestMessage(95, 42, "защищённый текст", now)
+			later.HasProtectedContent = true
+			quoteRecent.put(quoteSourceOf(later, now), now)
+		}},
+		{"current-anchor-over-cached-flags", "q", "sendSticker", true, func(msg *telego.Message, now time.Time) {
+			quoteRecent.put(quoteSourceOf(msg.ReplyToMessage, now), now)
+			msg.ReplyToMessage.HasProtectedContent = true
+		}},
+		{"protected-context", "q r p", "sendPhoto", true, func(msg *telego.Message, now time.Time) {
+			parent := quoteTestMessage(80, 42, "защищённый контекст", now)
+			parent.HasProtectedContent = true
+			msg.ReplyToMessage.ReplyToMessage = parent
+		}},
+		{"protected-parent-edit", "q r i", "sendDocument", true, func(msg *telego.Message, now time.Time) {
+			parent := quoteTestMessage(80, 42, "контекст", now)
+			msg.ReplyToMessage.ReplyToMessage = parent
+			quoteRecent.put(quoteSourceOf(msg.ReplyToMessage, now), now)
+			parent.HasProtectedContent = true
+			quoteRecent.put(quoteSourceOf(parent, now), now)
+		}},
+		{"unused-protected-context", "q", "sendSticker", false, func(msg *telego.Message, now time.Time) {
+			parent := quoteTestMessage(80, 42, "не включённый контекст", now)
+			parent.HasProtectedContent = true
+			msg.ReplyToMessage.ReplyToMessage = parent
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetQuoteHistory(t)
+			irisUseTestDB(t)
+			irisUseTestConfig(t, nil)
+			calls := 0
+			bot := irisTestBot(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				calls++
+				if path.Base(r.URL.Path) != tc.method {
+					t.Errorf("unexpected method: %s", r.URL.Path)
+				}
+				if err := r.ParseMultipartForm(4 << 20); err != nil {
+					t.Error(err)
+					return
+				}
+				defer r.MultipartForm.RemoveAll()
+				if got := r.FormValue("protect_content") == "true"; got != tc.protect {
+					t.Errorf("protection=%t want=%t", got, tc.protect)
+				}
+				if r.FormValue("chat_id") != "-100123" || r.FormValue("message_thread_id") != "42" {
+					t.Errorf("wrong destination: %v", r.Form)
+				}
+				if len(r.MultipartForm.File) != 1 {
+					t.Error("quote image missing")
+				}
+				fmt.Fprint(w, `{"ok":true,"result":{"message_id":101,"chat":{"id":-100123,"type":"supergroup"}}}`)
+			})
+			now := time.Now()
+			msg := quoteTestMessage(100, 42, tc.text, now)
+			msg.ReplyToMessage = quoteTestMessage(90, 42, "Цитата", now)
+			if tc.setup != nil {
+				tc.setup(msg, now)
+			}
+			if err := handleQuote(bot, msg, tc.text, "quote"); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 1 {
+				t.Fatalf("expected one quote, got %d requests", calls)
 			}
 		})
 	}

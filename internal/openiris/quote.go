@@ -16,7 +16,21 @@ import (
 	tu "github.com/mymmrac/telego/telegoutil"
 )
 
-const quoteHelp = "💬 Цитаты OpenIris\n\n/q — ответом на сообщение: WebP-стикер\n/q 3 — до 10 сообщений, начиная с ответа\n/q p — PNG-картинка\n/q i — PNG-файл без сжатия Telegram\n/q r — включить доступный контекст ответа\n/q #263238 — цвет фона; также black, white, blue, red, green, purple\nМожно сочетать: /q 3 p r blue\n/qcolor {цвет|reset} — свой цвет по умолчанию\n/privacy on; /privacy off — скрывать/показывать своё имя в новых цитатах этого чата; /hidden — переключить\n\nНесколько сообщений: только известные боту сообщения этой темы за последние 15 минут (до 256 на чат), без команд. Историю Telegram бот не скачивает; удаление вне бота ему неизвестно. Тексты кэша только в памяти.\nРендеринг локальный, без quote-api: текст/подписи и обозначения медиа, аватары с инициалами. Медиа, цветные/премиум-эмодзи и оформление 1:1 с QuotLy не поддержаны. Защищённые сообщения не цитируются. Анонимизация не скрывает имя внутри самого текста и не удаляет уже отправленные стикеры.\nРейтинги, архив/поиск, inline, Mini App и платежи QuotLy не перенесены."
+const quoteHelp = `💬 Цитаты OpenIris
+
+/q — ответом на сообщение: WebP-стикер
+/q 3 — до 10 сообщений, начиная с ответа
+/q p — PNG-картинка
+/q i — PNG-файл без сжатия Telegram
+/q r — включить доступный контекст ответа
+/q #263238 — цвет фона; также black, white, blue, red, green, purple
+Можно сочетать: /q 3 p r blue
+/qcolor {цвет|reset} — свой цвет по умолчанию
+/privacy on; /privacy off — скрывать/показывать своё имя в новых цитатах этого чата; /hidden — переключить
+
+Несколько сообщений: только известные боту сообщения этой темы за последние 15 минут (до 256 на чат), без команд. Историю Telegram бот не скачивает; удаление вне бота ему неизвестно. Тексты кэша только в памяти.
+Рендеринг локальный, без quote-api: текст/подписи и обозначения медиа, аватары с инициалами. Медиа, цветные/премиум-эмодзи и оформление 1:1 с QuotLy не поддержаны. Защита исходного сообщения/чата не блокирует цитату: результат отправляется с запретом пересылки и сохранения. Анонимизация не скрывает имя внутри самого текста и не удаляет уже отправленные стикеры.
+Рейтинги, архив/поиск, inline, Mini App и платежи QuotLy не перенесены.`
 
 var quoteSchema = []string{
 	`CREATE TABLE IF NOT EXISTS quote_preferences (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, color TEXT NOT NULL DEFAULT '#202c33', hidden INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id,user_id))`,
@@ -89,9 +103,10 @@ type quoteAuthor struct {
 }
 
 type quoteContext struct {
-	ID     int
-	Author quoteAuthor
-	Text   string
+	ID        int
+	Author    quoteAuthor
+	Text      string
+	Protected bool
 }
 
 // No Telegram objects/pointers are retained: edits cannot race with rendering.
@@ -102,6 +117,7 @@ type quoteSource struct {
 	Text         string
 	Context      quoteContext
 	Unavailable  bool
+	Protected    bool
 	Seen         time.Time
 }
 
@@ -185,9 +201,10 @@ func quoteMessageBody(msg *telego.Message) string {
 
 func quoteSourceOf(msg *telego.Message, now time.Time) quoteSource {
 	source := quoteSource{ChatID: msg.Chat.ID, ID: msg.MessageID, ThreadID: msg.MessageThreadID, Author: quoteAuthorOf(msg), Text: quoteMessageBody(msg), Seen: now}
-	source.Unavailable = msg.HasProtectedContent || msg.Chat.HasProtectedContent || source.Text == ""
-	if reply := msg.ReplyToMessage; reply != nil && !reply.HasProtectedContent && !reply.Chat.HasProtectedContent && (reply.Chat.ID == 0 || reply.Chat.ID == msg.Chat.ID) && reply.MessageThreadID == msg.MessageThreadID {
-		source.Context = quoteContext{ID: reply.MessageID, Author: quoteAuthorOf(reply), Text: quoteCleanText(quoteMessageBody(reply), 140)}
+	source.Unavailable = source.Text == ""
+	source.Protected = msg.HasProtectedContent || msg.Chat.HasProtectedContent
+	if reply := msg.ReplyToMessage; reply != nil && (reply.Chat.ID == 0 || reply.Chat.ID == msg.Chat.ID) && reply.MessageThreadID == msg.MessageThreadID {
+		source.Context = quoteContext{ID: reply.MessageID, Author: quoteAuthorOf(reply), Text: quoteCleanText(quoteMessageBody(reply), 140), Protected: reply.HasProtectedContent || reply.Chat.HasProtectedContent}
 	}
 	return source
 }
@@ -254,9 +271,6 @@ func (history *quoteHistory) collect(msg *telego.Message, count int, now time.Ti
 	if (anchor.Chat.ID != 0 && anchor.Chat.ID != msg.Chat.ID) || anchor.MessageThreadID != msg.MessageThreadID || anchor.MessageID <= 0 || anchor.MessageID >= msg.MessageID {
 		return nil, errors.New("нужен ответ на более раннее сообщение в этом чате и теме")
 	}
-	if msg.Chat.HasProtectedContent || anchor.HasProtectedContent || anchor.Chat.HasProtectedContent {
-		return nil, errors.New("сообщения с защитой содержимого не цитируются")
-	}
 	first := quoteSourceOf(anchor, now)
 	first.ChatID = msg.Chat.ID
 	history.mu.Lock()
@@ -268,6 +282,11 @@ func (history *quoteHistory) collect(msg *telego.Message, count int, now time.Ti
 			continue
 		}
 		if source.ID == anchor.MessageID {
+			// A cached snapshot must not drop a protection flag on the current reply.
+			source.Protected = source.Protected || first.Protected
+			if source.Context.ID == first.Context.ID {
+				source.Context.Protected = source.Context.Protected || first.Context.Protected
+			}
 			first = source
 		}
 		if source.ThreadID == msg.MessageThreadID && source.ID > anchor.MessageID && source.ID < msg.MessageID && !source.Unavailable {
@@ -275,7 +294,7 @@ func (history *quoteHistory) collect(msg *telego.Message, count int, now time.Ti
 		}
 	}
 	if first.Unavailable {
-		return nil, errors.New("сообщение удалено, защищено или не содержит поддерживаемого текста/медиа")
+		return nil, errors.New("сообщение удалено или не содержит поддерживаемого текста/медиа")
 	}
 	if count > 1 && (anchor.Date <= 0 || now.Unix()-anchor.Date >= 15*60) {
 		return nil, errors.New("для нескольких сообщений отметка должна быть младше 15 минут")
@@ -300,6 +319,7 @@ func (history *quoteHistory) collect(msg *telego.Message, count int, now time.Ti
 			} else {
 				result[i].Context.Author = parent.Author
 				result[i].Context.Text = quoteCleanText(parent.Text, 140)
+				result[i].Context.Protected = result[i].Context.Protected || parent.Protected
 			}
 			break
 		}
@@ -478,13 +498,17 @@ func handleQuote(bot *telego.Bot, msg *telego.Message, text, key string) error {
 	if msg.IsTopicMessage {
 		thread = msg.MessageThreadID
 	}
+	protect := msg.Chat.HasProtectedContent
+	for _, source := range sources {
+		protect = protect || source.Protected || (options.Context && source.Context.Text != "" && source.Context.Protected)
+	}
 	switch options.Format {
 	case "p":
-		_, err = bot.SendPhoto(&telego.SendPhotoParams{ChatID: tu.ID(msg.Chat.ID), MessageThreadID: thread, Photo: tu.File(namedReader{Reader: bytes.NewReader(data), name: "quote.png"}), ReplyParameters: reply})
+		_, err = bot.SendPhoto(&telego.SendPhotoParams{ChatID: tu.ID(msg.Chat.ID), MessageThreadID: thread, Photo: tu.File(namedReader{Reader: bytes.NewReader(data), name: "quote.png"}), ReplyParameters: reply, ProtectContent: protect})
 	case "i":
-		_, err = bot.SendDocument(&telego.SendDocumentParams{ChatID: tu.ID(msg.Chat.ID), MessageThreadID: thread, Document: tu.File(namedReader{Reader: bytes.NewReader(data), name: "quote.png"}), ReplyParameters: reply})
+		_, err = bot.SendDocument(&telego.SendDocumentParams{ChatID: tu.ID(msg.Chat.ID), MessageThreadID: thread, Document: tu.File(namedReader{Reader: bytes.NewReader(data), name: "quote.png"}), ReplyParameters: reply, ProtectContent: protect})
 	default:
-		_, err = bot.SendSticker(&telego.SendStickerParams{ChatID: tu.ID(msg.Chat.ID), MessageThreadID: thread, Sticker: tu.File(namedReader{Reader: bytes.NewReader(data), name: "quote.webp"}), ReplyParameters: reply})
+		_, err = bot.SendSticker(&telego.SendStickerParams{ChatID: tu.ID(msg.Chat.ID), MessageThreadID: thread, Sticker: tu.File(namedReader{Reader: bytes.NewReader(data), name: "quote.webp"}), ReplyParameters: reply, ProtectContent: protect})
 	}
 	if err != nil {
 		return errors.New("Telegram не подтвердил отправку цитаты; проверьте права бота отправлять стикеры/изображения/файлы")
