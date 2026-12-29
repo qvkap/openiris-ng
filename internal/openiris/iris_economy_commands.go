@@ -48,7 +48,7 @@ func irisValidateFinancialTarget(bot *telego.Bot, chatID, userID int64) error {
 	return errors.New("получатель не участник настроенного чата")
 }
 
-// Only financial commands are routed from private chats. Membership and command
+// Only financial commands and help are routed from private chats. Membership and command
 // permissions are always checked against the one configured community.
 func handleIrisPrivateEconomy(bot *telego.Bot, msg *telego.Message) bool {
 	username := ""
@@ -57,7 +57,10 @@ func handleIrisPrivateEconomy(bot *telego.Bot, msg *telego.Message) bool {
 	}
 	text := normalizeIrisCommand(msg.Text, username)
 	key := irisExtensionKey(text)
-	if key != "wallet" && key != "transfers" && key != "checks" && key != "exchange" && key != "gold_issue" {
+	if firstField(text) == "помощь" {
+		key = "help"
+	}
+	if key != "help" && key != "wallet" && key != "transfers" && key != "checks" && key != "exchange" && key != "gold_issue" {
 		return false
 	}
 	member, err := bot.GetChatMember(&telego.GetChatMemberParams{ChatID: tu.ID(allowedChatID), UserID: msg.From.ID})
@@ -74,7 +77,10 @@ func handleIrisPrivateEconomy(bot *telego.Bot, msg *telego.Message) bool {
 		return true
 	}
 	msg = irisNormalizedMessage(msg, text)
-	if key == "exchange" || key == "gold_issue" {
+	if key == "help" {
+		handleHelp(bot, msg)
+		return true
+	} else if key == "exchange" || key == "gold_issue" {
 		err = handleIrisExchange(bot, msg, text, key)
 	} else {
 		err = handleIrisEconomy(bot, msg, text, key)
