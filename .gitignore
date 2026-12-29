@@ -1,0 +1,6 @@
+cfg.kdl
+openiris
+*.db
+*.db-*
+*.log
+.DS_Store

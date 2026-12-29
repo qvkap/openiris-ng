@@ -1,0 +1,19 @@
+#!/sbin/openrc-run
+
+name="openiris"
+description="OpenIris Telegram + XMPP moderation bot"
+command="/home/rorka/openiris/openiris"
+command_user="rorka"
+directory="/home/rorka/openiris"
+command_background=true
+pidfile="/run/openiris.pid"
+output_log="/var/log/openiris.log"
+error_log="/var/log/openiris.err"
+supervisor=supervise-daemon
+respawn_delay=5
+respawn_max=0
+
+depend() {
+    need net
+    after firewall tg-bot-api xmppontg
+}
