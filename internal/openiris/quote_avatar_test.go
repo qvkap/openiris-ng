@@ -219,8 +219,16 @@ func TestQuoteAvatarsTelegramSourcesAndPrivacy(t *testing.T) {
 					if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
 						t.Error(err)
 					}
-					if params.ChatID != tc.wantChat {
+					wantID := tc.wantChat
+					if tc.noPhoto {
+						wantID = tc.wantUser
+					}
+					if params.ChatID != wantID {
 						t.Errorf("wrong chat avatar: %+v", params)
+					}
+					if tc.noPhoto {
+						fmt.Fprintf(w, `{"ok":true,"result":{"id":%d,"type":"private"}}`, wantID)
+						return
 					}
 					fmt.Fprintf(w, `{"ok":true,"result":{"id":%d,"type":"channel","title":"Канал","photo":{"small_file_id":"avatar-id"}}}`, tc.wantChat)
 				case "getFile":
@@ -294,7 +302,11 @@ func TestQuoteAvatarInvalidImages(t *testing.T) {
 			fmt.Fprint(w, `{"ok":false,"error_code":403,"description":"Forbidden"}`)
 			return
 		}
-		t.Errorf("failed avatar lookup was retried through %s", r.URL.Path)
+		if path.Base(r.URL.Path) == "getChat" {
+			fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Chat not found"}`)
+			return
+		}
+		t.Errorf("unexpected avatar request %s", r.URL.Path)
 	})
 	sources := []quoteSource{{Author: quoteAuthor{UserID: 20, Name: "Алиса"}}}
 	if img := loadQuoteAvatars(bot, sources)[sources[0].Author]; img != nil {
@@ -359,6 +371,181 @@ func TestQuoteAvatarDownloadFailuresAndLocalServer(t *testing.T) {
 			}
 			if downloads != wantDownloads {
 				t.Fatalf("downloads=%d want=%d", downloads, wantDownloads)
+			}
+		})
+	}
+}
+
+func TestQuoteAuthorLabelNeverDisappears(t *testing.T) {
+	regular, bold, err := quoteFontFaces(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer regular.Close()
+	defer bold.Close()
+	for _, tc := range []struct{ name, username, want string }{
+		{"Алиса", "alice", "Алиса"},
+		{"𝓐𝓵𝓲𝓬𝓮", "alice", "Alice"},
+		{"🦦", "gvkap", "@gvkap"},
+		{"\u200b\u2800\u3164\ufe0f", "gvkap", "@gvkap"},
+		{" ", "gvkap", "@gvkap"},
+		{"🦦", "", "Участник"},
+		{"🦦 Алиса", "alice", "Алиса"},
+		{"Скрытый автор", "", "Скрытый автор"},
+		{"Аноним", "", "Аноним"},
+	} {
+		t.Run(tc.name+tc.username, func(t *testing.T) {
+			author := quoteAuthor{UserID: 20, Name: tc.name, Username: tc.username}
+			if got := quoteAuthorLabel(bold, author); got != tc.want {
+				t.Fatalf("label=%q want=%q", got, tc.want)
+			}
+			data, err := renderQuote([]quoteSource{{Author: author, Text: "Крымский мостик"}}, quoteOptions{Format: "p"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			img, err := png.Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Author id 20 has a pink accent. Count actual header pixels, not
+			// the avatar or the white message text, to catch an empty header.
+			pixels := 0
+			for y := 15; y < 60 && y < img.Bounds().Dy(); y++ {
+				for x := 114; x < img.Bounds().Dx()-15; x++ {
+					c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+					if c.R > 170 && c.B > 120 && int(c.R)-int(c.G) > 35 && c.A > 240 {
+						pixels++
+					}
+				}
+			}
+			if pixels < 20 {
+				t.Fatalf("author header rendered blank: %d accent pixels", pixels)
+			}
+			if dir := os.Getenv("OPENIRIS_QUOTE_PREVIEW_DIR"); dir != "" && tc.name == "🦦" && tc.username == "gvkap" {
+				if err := os.WriteFile(filepath.Join(dir, "quote-username-fallback.png"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestQuotePublicAvatarFallbackAndPrivacy(t *testing.T) {
+	for _, tc := range []string{"empty-profile", "profile-error", "profile-download-error", "small-public-file-error", "anonymous", "hidden-forward"} {
+		t.Run(tc, func(t *testing.T) {
+			irisUseTestDB(t)
+			irisUseTestConfig(t, nil)
+			resetQuoteHistory(t)
+			avatarPNG := quoteTestAvatarPNG(t)
+			calls := make(map[string]int)
+			bot := irisTestBot(t, func(w http.ResponseWriter, r *http.Request) {
+				method := path.Base(r.URL.Path)
+				calls[method]++
+				w.Header().Set("Content-Type", "application/json")
+				switch method {
+				case "getUserProfilePhotos":
+					if tc == "profile-error" {
+						fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"profile unavailable"}`)
+						return
+					}
+					if tc == "profile-download-error" {
+						fmt.Fprint(w, `{"ok":true,"result":{"total_count":1,"photos":[[{"file_id":"bad-profile"}]]}}`)
+						return
+					}
+					fmt.Fprint(w, `{"ok":true,"result":{"total_count":0,"photos":[]}}`)
+				case "getChat":
+					var params struct {
+						ChatID int64 `json:"chat_id"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+						t.Error(err)
+					}
+					if params.ChatID != 20 {
+						t.Errorf("wrong photo identity: %d", params.ChatID)
+					}
+					fmt.Fprint(w, `{"ok":true,"result":{"id":20,"type":"private","photo":{"small_file_id":"public-small","big_file_id":"public-big"}}}`)
+				case "getFile":
+					var params struct {
+						FileID string `json:"file_id"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+						t.Error(err)
+					}
+					if params.FileID == "bad-profile" || (tc == "small-public-file-error" && params.FileID == "public-small") {
+						fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"file unavailable"}`)
+						return
+					}
+					fmt.Fprint(w, `{"ok":true,"result":{"file_path":"photos/avatar.png"}}`)
+				case "avatar.png":
+					w.Header().Set("Content-Type", "image/png")
+					w.Write(avatarPNG)
+				case "sendPhoto":
+					if err := r.ParseMultipartForm(4 << 20); err != nil {
+						t.Error(err)
+						return
+					}
+					defer r.MultipartForm.RemoveAll()
+					if len(r.MultipartForm.File["photo"]) != 1 {
+						t.Error("quote missing")
+						return
+					}
+					f, err := r.MultipartForm.File["photo"][0].Open()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer f.Close()
+					img, err := png.Decode(f)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					green := 0
+					for y := 0; y < img.Bounds().Dy(); y++ {
+						for x := 0; x < 75; x++ {
+							c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+							if c.G > 190 && c.R < 10 && c.B < 10 && c.A > 250 {
+								green++
+							}
+						}
+					}
+					if tc == "anonymous" || tc == "hidden-forward" {
+						if green != 0 {
+							t.Error("anonymous quote contains actual photo")
+						}
+					} else if green < 3000 {
+						t.Errorf("public avatar missing: %d green pixels", green)
+					}
+					fmt.Fprint(w, `{"ok":true,"result":{"message_id":101,"chat":{"id":-100123,"type":"supergroup"}}}`)
+				default:
+					t.Errorf("unexpected request %s", method)
+				}
+			})
+			now := time.Now()
+			msg := quoteTestMessage(100, 42, "q p", now)
+			msg.ReplyToMessage = quoteTestMessage(90, 42, "Крымский мостик", now)
+			msg.ReplyToMessage.From.FirstName = "\u2800🦦"
+			msg.ReplyToMessage.From.Username = "gvkap"
+			if tc == "anonymous" {
+				if _, err := db.Exec(`INSERT INTO quote_preferences(chat_id,user_id,hidden) VALUES(?,?,1)`, msg.Chat.ID, int64(20)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc == "hidden-forward" {
+				msg.ReplyToMessage.ForwardOrigin = &telego.MessageOriginHiddenUser{SenderUserName: "gvkap"}
+			}
+			if err := handleQuote(bot, msg, "q p", "quote"); err != nil {
+				t.Fatal(err)
+			}
+			if calls["sendPhoto"] != 1 {
+				t.Fatal("quote not sent")
+			}
+			if tc == "anonymous" || tc == "hidden-forward" {
+				if len(calls) != 1 {
+					t.Fatalf("anonymous author looked up: %v", calls)
+				}
+			} else if calls["getChat"] != 1 || calls["avatar.png"] != 1 {
+				t.Fatalf("public photo fallback failed: %v", calls)
 			}
 		})
 	}

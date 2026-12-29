@@ -18,6 +18,7 @@ import (
 	"github.com/fogleman/gg"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/opentype"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Same type family as quote-api; keep the SIL OFL beside the embedded files.
@@ -150,14 +151,42 @@ func quoteLinesHeight(face font.Face, lines []string, step float64) float64 {
 	return quoteCap(face) + float64(len(lines)-1)*step + math.Max(0, float64(ink.Max.Y)/64)
 }
 
+// Telegram permits emoji-only names, styled Unicode letters and invisible
+// fillers. gg skips missing glyphs entirely, so a nonempty string can still
+// draw a completely blank header. Prefer readable name glyphs, then the real
+// @username supplied by Telegram, never an identity guessed from a name.
+func quoteAuthorLabel(face font.Face, author quoteAuthor) string {
+	visible := func(text string) string {
+		var out strings.Builder
+		for _, r := range norm.NFKC.String(text) {
+			if unicode.IsSpace(r) {
+				out.WriteByte(' ')
+				continue
+			}
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == 0x2800 || r == 0x115f || r == 0x1160 || r == 0x3164 || r == 0xffa0 {
+				continue
+			}
+			bounds, _, ok := face.GlyphBounds(r)
+			if ok && bounds.Min.X < bounds.Max.X && bounds.Min.Y < bounds.Max.Y {
+				out.WriteRune(r)
+			}
+		}
+		return strings.Join(strings.Fields(out.String()), " ")
+	}
+	if name := visible(author.Name); name != "" {
+		return name
+	}
+	if username := visible(strings.TrimPrefix(author.Username, "@")); username != "" {
+		return "@" + username
+	}
+	return "Участник"
+}
+
 func quoteLayout(sources []quoteSource, options quoteOptions, regular, name, reply, replyBold font.Face, size float64) ([]quoteRenderBlock, float64, float64) {
 	y, width := 4.0, 0.0
 	var blocks []quoteRenderBlock
 	for _, source := range sources {
-		author := strings.Join(strings.Fields(source.Author.Name), " ")
-		if author == "" {
-			author = "Участник"
-		}
+		author := quoteAuthorLabel(name, source.Author)
 		block := quoteRenderBlock{Author: quoteEllipsis(name, author, quoteMaxTextWidth), Initial: quoteInitials(author), Y: y}
 		block.Lines = quoteWrap(regular, source.Text, quoteMaxTextWidth)
 		contentWidth := quoteTextWidth(name, block.Author)
@@ -166,7 +195,7 @@ func quoteLayout(sources []quoteSource, options quoteOptions, regular, name, rep
 		cursor += quoteLinesHeight(name, []string{block.Author}, size)
 		if options.Context && source.Context.Text != "" {
 			cursor += 12
-			block.ContextAuthor = quoteEllipsis(replyBold, strings.Join(strings.Fields(source.Context.Author.Name), " "), quoteMaxTextWidth-24)
+			block.ContextAuthor = quoteEllipsis(replyBold, quoteAuthorLabel(replyBold, source.Context.Author), quoteMaxTextWidth-24)
 			block.ContextLines = quoteWrap(reply, source.Context.Text, quoteMaxTextWidth-24)
 			if len(block.ContextLines) > 2 {
 				block.ContextLines = block.ContextLines[:2]

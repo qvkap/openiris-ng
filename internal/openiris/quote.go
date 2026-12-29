@@ -98,9 +98,10 @@ func parseQuoteColor(value string) (string, bool) {
 }
 
 type quoteAuthor struct {
-	UserID int64
-	Name   string
-	ChatID int64
+	UserID   int64
+	Name     string
+	ChatID   int64
+	Username string
 }
 
 type quoteContext struct {
@@ -125,10 +126,10 @@ type quoteSource struct {
 func quoteAuthorOf(msg *telego.Message) quoteAuthor {
 	user := func(u telego.User) quoteAuthor {
 		name := strings.TrimSpace(u.FirstName + " " + u.LastName)
-		if name == "" {
+		if name == "" && u.Username == "" {
 			name = "Участник"
 		}
-		return quoteAuthor{UserID: u.ID, Name: quoteCleanText(name, 80)}
+		return quoteAuthor{UserID: u.ID, Name: quoteCleanText(name, 80), Username: u.Username}
 	}
 	switch origin := msg.ForwardOrigin.(type) {
 	case *telego.MessageOriginUser:
@@ -137,12 +138,12 @@ func quoteAuthorOf(msg *telego.Message) quoteAuthor {
 		// Do not try to resolve the hidden sender by a matching name/username.
 		return quoteAuthor{Name: "Скрытый автор"}
 	case *telego.MessageOriginChat:
-		return quoteAuthor{Name: quoteCleanText(origin.SenderChat.Title, 80), ChatID: origin.SenderChat.ID}
+		return quoteAuthor{Name: quoteCleanText(origin.SenderChat.Title, 80), ChatID: origin.SenderChat.ID, Username: origin.SenderChat.Username}
 	case *telego.MessageOriginChannel:
-		return quoteAuthor{Name: quoteCleanText(origin.Chat.Title, 80), ChatID: origin.Chat.ID}
+		return quoteAuthor{Name: quoteCleanText(origin.Chat.Title, 80), ChatID: origin.Chat.ID, Username: origin.Chat.Username}
 	}
 	if msg.SenderChat != nil {
-		return quoteAuthor{Name: quoteCleanText(msg.SenderChat.Title, 80), ChatID: msg.SenderChat.ID}
+		return quoteAuthor{Name: quoteCleanText(msg.SenderChat.Title, 80), ChatID: msg.SenderChat.ID, Username: msg.SenderChat.Username}
 	}
 	if msg.From != nil {
 		return user(*msg.From)

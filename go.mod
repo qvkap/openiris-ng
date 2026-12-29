@@ -9,6 +9,7 @@ require (
 	github.com/mymmrac/telego v0.29.2
 	github.com/sblinch/kdl-go v0.0.0-20260121213736-8b7053306ca6
 	golang.org/x/image v0.38.0
+	golang.org/x/text v0.35.0
 )
 
 require (
@@ -29,5 +30,4 @@ require (
 	github.com/valyala/fastjson v1.6.10 // indirect
 	golang.org/x/arch v0.6.0 // indirect
 	golang.org/x/sys v0.39.0 // indirect
-	golang.org/x/text v0.35.0 // indirect
 )

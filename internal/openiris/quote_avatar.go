@@ -7,6 +7,7 @@ import (
 	"image"
 	_ "image/jpeg"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,36 +23,74 @@ import (
 // no unbounded image cache or Telegram download URL is stored in history.
 func loadQuoteAvatars(bot *telego.Bot, sources []quoteSource) map[quoteAuthor]image.Image {
 	out := make(map[quoteAuthor]image.Image)
+	type peer struct{ userID, chatID int64 }
+	loaded := make(map[peer]image.Image)
 	for _, source := range sources {
 		author := source.Author
 		if author.UserID == 0 && author.ChatID == 0 {
 			continue
 		}
-		if _, loaded := out[author]; loaded {
-			continue
-		}
-		out[author] = nil
-		fileID := ""
-		if author.UserID != 0 {
-			photos, err := bot.GetUserProfilePhotos(&telego.GetUserProfilePhotosParams{UserID: author.UserID, Limit: 1})
-			if err == nil && photos != nil && len(photos.Photos) > 0 && len(photos.Photos[0]) > 0 {
-				fileID = photos.Photos[0][0].FileID
-			}
-		} else {
-			chat, err := bot.GetChat(&telego.GetChatParams{ChatID: tu.ID(author.ChatID)})
-			if err == nil && chat != nil && chat.Photo != nil {
-				fileID = chat.Photo.SmallFileID
-			}
-		}
-		if fileID == "" {
-			continue
-		}
-		photo, err := downloadQuoteAvatar(bot, fileID)
-		if err == nil {
+		key := peer{author.UserID, author.ChatID}
+		if photo, ok := loaded[key]; ok {
 			out[author] = photo
+			continue
+		}
+		photo, status := resolveQuoteAvatar(bot, author)
+		out[author], loaded[key] = photo, photo
+		if photo == nil {
+			// Never log raw HTTP/Bot API errors: they may include a bot token.
+			log.Printf("quote avatar: user_id=%d chat_id=%d fallback=initials status=%s", author.UserID, author.ChatID, status)
 		}
 	}
 	return out
+}
+
+func resolveQuoteAvatar(bot *telego.Bot, author quoteAuthor) (image.Image, string) {
+	tried := make(map[string]bool)
+	try := func(fileID string) image.Image {
+		if fileID == "" || tried[fileID] {
+			return nil
+		}
+		tried[fileID] = true
+		photo, _ := downloadQuoteAvatar(bot, fileID)
+		return photo
+	}
+	profileStatus := ""
+	if author.UserID != 0 {
+		profileStatus = "profile_empty;"
+		photos, err := bot.GetUserProfilePhotos(&telego.GetUserProfilePhotosParams{UserID: author.UserID, Limit: 1})
+		if err != nil {
+			profileStatus = "profile_lookup_failed;"
+		}
+		if err == nil && photos != nil && len(photos.Photos) > 0 {
+			for _, size := range photos.Photos[0] {
+				profileStatus = "profile_download_failed;"
+				if photo := try(size.FileID); photo != nil {
+					return photo, ""
+				}
+			}
+		}
+	}
+	// A user can expose a public/fallback profile photo through getChat even
+	// when getUserProfilePhotos is empty. Query only the known numeric peer;
+	// hidden/anonymous authors never reach this function through the loader.
+	id := author.UserID
+	if id == 0 {
+		id = author.ChatID
+	}
+	chat, err := bot.GetChat(&telego.GetChatParams{ChatID: tu.ID(id)})
+	if err != nil {
+		return nil, profileStatus + "chat_lookup_failed"
+	}
+	if chat == nil || chat.Photo == nil {
+		return nil, profileStatus + "chat_photo_empty"
+	}
+	for _, fileID := range []string{chat.Photo.SmallFileID, chat.Photo.BigFileID} {
+		if photo := try(fileID); photo != nil {
+			return photo, ""
+		}
+	}
+	return nil, profileStatus + "chat_photo_download_failed"
 }
 
 func downloadQuoteAvatar(bot *telego.Bot, fileID string) (image.Image, error) {

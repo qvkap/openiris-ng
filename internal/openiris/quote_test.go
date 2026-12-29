@@ -236,9 +236,9 @@ func TestQuotePrivacyAndColorPersistence(t *testing.T) {
 	if err != nil || color != "#17365d" || !hidden {
 		t.Fatalf("settings lost: %s %t %v", color, hidden, err)
 	}
-	original := []quoteSource{{Author: quoteAuthor{UserID: 20, Name: "Алиса"}, Context: quoteContext{Author: quoteAuthor{UserID: 20, Name: "Алиса"}, Text: "ответ"}, Text: "основной текст"}}
+	original := []quoteSource{{Author: quoteAuthor{UserID: 20, Name: "Алиса", Username: "alice"}, Context: quoteContext{Author: quoteAuthor{UserID: 20, Name: "Алиса", Username: "alice"}, Text: "ответ"}, Text: "основной текст"}}
 	sources, err := anonymizeQuoteSources(database, msg.Chat.ID, original)
-	if err != nil || sources[0].Author != (quoteAuthor{Name: "Аноним"}) || sources[0].Context.Author.UserID != 0 || sources[0].Context.Author.Name != "Аноним" || original[0].Author.Name != "Алиса" {
+	if err != nil || sources[0].Author != (quoteAuthor{Name: "Аноним"}) || sources[0].Context.Author != (quoteAuthor{Name: "Аноним"}) || original[0].Author.Name != "Алиса" || original[0].Author.Username != "alice" {
 		t.Fatalf("privacy failed %+v %v", sources, err)
 	}
 	sources, err = anonymizeQuoteSources(database, -999, original)
@@ -336,6 +336,10 @@ func TestQuoteMultipartRouting(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				if path.Base(r.URL.Path) == "getUserProfilePhotos" {
 					fmt.Fprint(w, `{"ok":true,"result":{"total_count":0,"photos":[]}}`)
+					return
+				}
+				if path.Base(r.URL.Path) == "getChat" {
+					fmt.Fprint(w, `{"ok":true,"result":{"id":20,"type":"private"}}`)
 					return
 				}
 				calls++
@@ -453,6 +457,10 @@ func TestQuoteProtectedContentRendersAndPreservesProtection(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				if path.Base(r.URL.Path) == "getUserProfilePhotos" {
 					fmt.Fprint(w, `{"ok":true,"result":{"total_count":0,"photos":[]}}`)
+					return
+				}
+				if path.Base(r.URL.Path) == "getChat" {
+					fmt.Fprint(w, `{"ok":true,"result":{"id":20,"type":"private"}}`)
 					return
 				}
 				calls++
