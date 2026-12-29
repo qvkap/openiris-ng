@@ -1,5 +1,5 @@
 cfg.kdl
-openiris
+/openiris
 *.db
 *.db-*
 *.log
