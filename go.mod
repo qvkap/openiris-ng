@@ -3,9 +3,12 @@ module bot
 go 1.26.1
 
 require (
+	github.com/HugoSmits86/nativewebp v1.3.0
+	github.com/fogleman/gg v1.3.0
 	github.com/mattn/go-sqlite3 v1.14.38
 	github.com/mymmrac/telego v0.29.2
 	github.com/sblinch/kdl-go v0.0.0-20260121213736-8b7053306ca6
+	golang.org/x/image v0.38.0
 )
 
 require (
@@ -15,7 +18,6 @@ require (
 	github.com/bytedance/sonic/loader v0.5.0 // indirect
 	github.com/cloudwego/base64x v0.1.6 // indirect
 	github.com/fasthttp/router v1.5.0 // indirect
-	github.com/fogleman/gg v1.3.0 // indirect
 	github.com/golang/freetype v0.0.0-20170609003504-e2365dfdc4a0 // indirect
 	github.com/grbit/go-json v0.11.0 // indirect
 	github.com/klauspost/compress v1.18.2 // indirect
@@ -26,6 +28,6 @@ require (
 	github.com/valyala/fasthttp v1.69.0 // indirect
 	github.com/valyala/fastjson v1.6.10 // indirect
 	golang.org/x/arch v0.6.0 // indirect
-	golang.org/x/image v0.38.0 // indirect
 	golang.org/x/sys v0.39.0 // indirect
+	golang.org/x/text v0.35.0 // indirect
 )

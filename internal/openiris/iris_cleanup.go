@@ -209,6 +209,7 @@ func handleIrisCleanup(bot *telego.Bot, msg *telego.Message, text string) error 
 		}
 		attempted += len(batch)
 		for _, id := range batch {
+			quoteRecent.forget(msg.Chat.ID, id, now)
 			if _, indexErr := db.Exec(`DELETE FROM iris_message_index WHERE chat_id=? AND message_id=?`, msg.Chat.ID, id); indexErr != nil {
 				err = fmt.Errorf("Telegram принял удаление, но индекс не обновлён: %w", indexErr)
 				break

@@ -17,6 +17,7 @@ func registerIrisCommands() {
 		moduleMeta{Key: "safety", Title: "Антиспам", Description: "Локальные антиспам и SCAM-базы"},
 		moduleMeta{Key: "market", Title: "Локальная биржа", Description: "Виртуальные монеты и голд OpenIris"},
 		moduleMeta{Key: "awards", Title: "Награды", Description: "Медали и награждающие"},
+		moduleMeta{Key: "quotes", Title: "Цитаты", Description: "Локальные стикеры и PNG из сообщений"},
 	)
 	commandsCatalog = append(commandsCatalog,
 		commandMeta{Key: "notes_manage", Module: "notes", Title: "управление заметками", DefaultRank: 3},
@@ -46,6 +47,8 @@ func registerIrisCommands() {
 		commandMeta{Key: "awards_view", Module: "awards", Title: "вызов наград", DefaultRank: 0},
 		commandMeta{Key: "awards_remove", Module: "awards", Title: "снятие наград", DefaultRank: 0},
 		commandMeta{Key: "awards_manage", Module: "awards", Title: "управление наградами", DefaultRank: 4},
+		commandMeta{Key: "quote", Module: "quotes", Title: "цитата", DefaultRank: 0},
+		commandMeta{Key: "quote_color", Module: "quotes", Title: "цвет цитат", DefaultRank: 0},
 	)
 }
 
@@ -67,6 +70,7 @@ func initIrisSchema(database *sql.DB) error {
 	queries = append(queries, irisAwardsSchema...)
 	queries = append(queries, irisCleanupSchema...)
 	queries = append(queries, irisTriggerSchema...)
+	queries = append(queries, quoteSchema...)
 	tx, err := database.Begin()
 	if err != nil {
 		return err
@@ -84,6 +88,12 @@ func irisExtensionKey(text string) string {
 	line, _, _ := strings.Cut(strings.ToLower(text), "\n")
 	line = strings.TrimSpace(line)
 	switch {
+	case irisStarts(line, "q", "цитата"):
+		return "quote"
+	case irisStarts(line, "qcolor"):
+		return "quote_color"
+	case irisStarts(line, "privacy", "hidden"):
+		return "quote_privacy"
 	case isIrisTriggerCommand(text):
 		return "safety_manage"
 	case irisStarts(line, "наградить"):
@@ -170,11 +180,14 @@ func handleIrisExtension(bot *telego.Bot, msg *telego.Message, text string) bool
 	}
 	// Only the actual Telegram owner can use the recovery command.
 	recovery := strings.EqualFold(text, "восстановить создателя")
-	if !ownerAction && !recovery && !canUseCommand(bot, msg, key) {
+	// Personal anonymization remains available even if quotes are disabled.
+	if !ownerAction && !recovery && key != "quote_privacy" && !canUseCommand(bot, msg, key) {
 		return true
 	}
 	var err error
 	switch key {
+	case "quote", "quote_color", "quote_privacy":
+		err = handleQuote(bot, msg, text, key)
 	case "awards_give", "awards_view", "awards_remove", "awards_manage":
 		err = handleIrisAwards(bot, msg, text, key)
 	case "delete_message":
@@ -207,7 +220,11 @@ func handleIrisExtension(bot *telego.Bot, msg *telego.Message, text string) bool
 		err = handleIrisPunishmentInfo(bot, msg, text, key)
 	}
 	if err != nil {
-		sendMsgPlain(bot, msg.Chat.ID, "❌ | "+err.Error())
+		if key == "quote" || key == "quote_color" || key == "quote_privacy" {
+			sendQuoteText(bot, msg, "❌ | "+err.Error())
+		} else {
+			sendMsgPlain(bot, msg.Chat.ID, "❌ | "+err.Error())
+		}
 	}
 	return true
 }

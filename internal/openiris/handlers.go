@@ -25,11 +25,14 @@ func handleMessage(bot *telego.Bot, update telego.Update) {
 		log.Printf("message index: %v", err)
 	}
 	if enforceIrisAntispam(bot, msg.Chat, msg.From) {
+		quoteRecent.forget(msg.Chat.ID, msg.MessageID, time.Now())
 		return
 	}
 	if processIrisMessageFilters(bot, msg) {
+		quoteRecent.forget(msg.Chat.ID, msg.MessageID, time.Now())
 		return
 	}
+	rememberQuoteMessage(msg, time.Now())
 	// Do not relay accidentally posted bearer codes into the XMPP bridge.
 	username := ""
 	if meUser != nil {
@@ -69,9 +72,14 @@ func handleIrisEditedMessage(bot *telego.Bot, update telego.Update) {
 		log.Printf("edited message index: %v", err)
 	}
 	if enforceIrisAntispam(bot, msg.Chat, msg.From) {
+		quoteRecent.forget(msg.Chat.ID, msg.MessageID, time.Now())
 		return
 	}
-	processIrisMessageFilters(bot, msg)
+	if processIrisMessageFilters(bot, msg) {
+		quoteRecent.forget(msg.Chat.ID, msg.MessageID, time.Now())
+		return
+	}
+	rememberQuoteMessage(msg, time.Now())
 }
 
 func dispatchIrisText(bot *telego.Bot, msg *telego.Message, input string) bool {
