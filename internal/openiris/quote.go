@@ -29,7 +29,7 @@ const quoteHelp = `💬 Цитаты OpenIris
 /privacy on; /privacy off — скрывать/показывать своё имя в новых цитатах этого чата; /hidden — переключить
 
 Несколько сообщений: только известные боту сообщения этой темы за последние 15 минут (до 256 на чат), без команд. Историю Telegram бот не скачивает; удаление вне бота ему неизвестно. Тексты кэша только в памяти.
-Рендеринг локальный, без quote-api: текст/подписи и обозначения медиа, аватары с инициалами. Медиа, цветные/премиум-эмодзи и оформление 1:1 с QuotLy не поддержаны. Защита исходного сообщения/чата не блокирует цитату: результат отправляется с запретом пересылки и сохранения. Анонимизация не скрывает имя внутри самого текста и не удаляет уже отправленные стикеры.
+Рендеринг локальный, без quote-api: компактный пузырь по размеру текста, Noto Sans, фото профиля через Telegram (если недоступно — инициалы). При /privacy on и для скрытого автора фото не загружается. Медиа пока обозначаются текстом; цветные/премиум-эмодзи и полное оформление 1:1 с QuotLy не поддержаны. Защита исходного сообщения/чата не блокирует цитату: результат отправляется с запретом пересылки и сохранения. Анонимизация не скрывает имя внутри самого текста и не удаляет уже отправленные стикеры.
 Рейтинги, архив/поиск, inline, Mini App и платежи QuotLy не перенесены.`
 
 var quoteSchema = []string{
@@ -100,6 +100,7 @@ func parseQuoteColor(value string) (string, bool) {
 type quoteAuthor struct {
 	UserID int64
 	Name   string
+	ChatID int64
 }
 
 type quoteContext struct {
@@ -136,12 +137,12 @@ func quoteAuthorOf(msg *telego.Message) quoteAuthor {
 		// Do not try to resolve the hidden sender by a matching name/username.
 		return quoteAuthor{Name: "Скрытый автор"}
 	case *telego.MessageOriginChat:
-		return quoteAuthor{Name: quoteCleanText(origin.SenderChat.Title, 80)}
+		return quoteAuthor{Name: quoteCleanText(origin.SenderChat.Title, 80), ChatID: origin.SenderChat.ID}
 	case *telego.MessageOriginChannel:
-		return quoteAuthor{Name: quoteCleanText(origin.Chat.Title, 80)}
+		return quoteAuthor{Name: quoteCleanText(origin.Chat.Title, 80), ChatID: origin.Chat.ID}
 	}
 	if msg.SenderChat != nil {
-		return quoteAuthor{Name: quoteCleanText(msg.SenderChat.Title, 80)}
+		return quoteAuthor{Name: quoteCleanText(msg.SenderChat.Title, 80), ChatID: msg.SenderChat.ID}
 	}
 	if msg.From != nil {
 		return user(*msg.From)
@@ -489,7 +490,8 @@ func handleQuote(bot *telego.Bot, msg *telego.Message, text, key string) error {
 	default:
 		return errors.New("генератор изображений занят; попробуйте позже")
 	}
-	data, err := renderQuote(sources, options)
+	// Only load photos after applying privacy and acquiring the render slot.
+	data, err := renderQuoteWithAvatars(sources, options, loadQuoteAvatars(bot, sources))
 	if err != nil {
 		return err
 	}

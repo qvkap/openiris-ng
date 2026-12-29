@@ -184,10 +184,10 @@ func TestQuoteAttributionMediaAndContext(t *testing.T) {
 		origin telego.MessageOrigin
 		author quoteAuthor
 	}{
-		{&telego.MessageOriginUser{SenderUser: telego.User{ID: 30, FirstName: "Боб"}}, quoteAuthor{30, "Боб"}},
-		{&telego.MessageOriginHiddenUser{SenderUserName: "Секрет"}, quoteAuthor{0, "Скрытый автор"}},
-		{&telego.MessageOriginChat{SenderChat: telego.Chat{Title: "Чат"}}, quoteAuthor{0, "Чат"}},
-		{&telego.MessageOriginChannel{Chat: telego.Chat{Title: "Канал"}}, quoteAuthor{0, "Канал"}},
+		{&telego.MessageOriginUser{SenderUser: telego.User{ID: 30, FirstName: "Боб"}}, quoteAuthor{UserID: 30, Name: "Боб"}},
+		{&telego.MessageOriginHiddenUser{SenderUserName: "Секрет"}, quoteAuthor{Name: "Скрытый автор"}},
+		{&telego.MessageOriginChat{SenderChat: telego.Chat{Title: "Чат"}}, quoteAuthor{Name: "Чат"}},
+		{&telego.MessageOriginChannel{Chat: telego.Chat{Title: "Канал"}}, quoteAuthor{Name: "Канал"}},
 	} {
 		msg.ForwardOrigin = tc.origin
 		if author := quoteAuthorOf(msg); author != tc.author {
@@ -236,7 +236,7 @@ func TestQuotePrivacyAndColorPersistence(t *testing.T) {
 	if err != nil || color != "#17365d" || !hidden {
 		t.Fatalf("settings lost: %s %t %v", color, hidden, err)
 	}
-	original := []quoteSource{{Author: quoteAuthor{20, "Алиса"}, Context: quoteContext{Author: quoteAuthor{20, "Алиса"}, Text: "ответ"}, Text: "основной текст"}}
+	original := []quoteSource{{Author: quoteAuthor{UserID: 20, Name: "Алиса"}, Context: quoteContext{Author: quoteAuthor{UserID: 20, Name: "Алиса"}, Text: "ответ"}, Text: "основной текст"}}
 	sources, err := anonymizeQuoteSources(database, msg.Chat.ID, original)
 	if err != nil || sources[0].Author != (quoteAuthor{Name: "Аноним"}) || sources[0].Context.Author.UserID != 0 || sources[0].Context.Author.Name != "Аноним" || original[0].Author.Name != "Алиса" {
 		t.Fatalf("privacy failed %+v %v", sources, err)
@@ -261,7 +261,7 @@ func TestQuotePrivacyAndColorPersistence(t *testing.T) {
 }
 
 func TestQuoteRenderFormatsAndWrapping(t *testing.T) {
-	sources := []quoteSource{{Author: quoteAuthor{20, "Алиса"}, Text: "Привет, мир! <b>Без HTML</b>\nДлиннаяссылкабезпробеловДлиннаяссылкабезпробелов", Context: quoteContext{Author: quoteAuthor{30, "Боб"}, Text: "Контекст сообщения"}}}
+	sources := []quoteSource{{Author: quoteAuthor{UserID: 20, Name: "Алиса"}, Text: "Привет, мир! <b>Без HTML</b>\nДлиннаяссылкабезпробеловДлиннаяссылкабезпробелов", Context: quoteContext{Author: quoteAuthor{UserID: 30, Name: "Боб"}, Text: "Контекст сообщения"}}}
 	for _, format := range []string{"webp", "p", "i"} {
 		data, err := renderQuote(sources, quoteOptions{Format: format, Color: "white", Context: true})
 		if err != nil {
@@ -280,7 +280,7 @@ func TestQuoteRenderFormatsAndWrapping(t *testing.T) {
 		if format != "webp" {
 			wantWidth, maxHeight = 768, 1800
 		}
-		if img.Bounds().Dx() != wantWidth || img.Bounds().Dy() > maxHeight || img.Bounds().Dy() < 100 {
+		if img.Bounds().Dx() > wantWidth || img.Bounds().Dy() > maxHeight || img.Bounds().Dy() < 100 || (format == "webp" && max(img.Bounds().Dx(), img.Bounds().Dy()) != 512) {
 			t.Fatalf("bad dimensions: %s %v", format, img.Bounds())
 		}
 		_, _, _, alpha := img.At(0, 0).RGBA()
@@ -334,6 +334,10 @@ func TestQuoteMultipartRouting(t *testing.T) {
 			var calls int
 			bot := irisTestBot(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				if path.Base(r.URL.Path) == "getUserProfilePhotos" {
+					fmt.Fprint(w, `{"ok":true,"result":{"total_count":0,"photos":[]}}`)
+					return
+				}
 				calls++
 				if path.Base(r.URL.Path) != tc.method {
 					t.Errorf("unexpected method %s", r.URL.Path)
@@ -447,6 +451,10 @@ func TestQuoteProtectedContentRendersAndPreservesProtection(t *testing.T) {
 			calls := 0
 			bot := irisTestBot(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				if path.Base(r.URL.Path) == "getUserProfilePhotos" {
+					fmt.Fprint(w, `{"ok":true,"result":{"total_count":0,"photos":[]}}`)
+					return
+				}
 				calls++
 				if path.Base(r.URL.Path) != tc.method {
 					t.Errorf("unexpected method: %s", r.URL.Path)
