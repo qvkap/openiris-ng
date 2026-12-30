@@ -39,6 +39,8 @@ func Run() {
 	}
 	stopTimers := startIrisTimerWorker(bot)
 	defer stopTimers()
+	stopVotes := startIrisVoteWorker()
+	defer stopVotes()
 
 	updates, err := bot.UpdatesViaLongPolling(nil)
 	if err != nil {
@@ -66,17 +68,17 @@ func Run() {
 
 	bh.Handle(func(bot *telego.Bot, update telego.Update) {
 		event := update.MyChatMember
-		if event.Chat.ID != allowedChatID {
-			sendMsgPlain(bot, event.Chat.ID, "❌ | Этот бот может работать только в Линуксоидальне.")
-			bot.LeaveChat(&telego.LeaveChatParams{ChatID: tu.ID(event.Chat.ID)})
+		if event.Chat.Type != telego.ChatTypeGroup && event.Chat.Type != telego.ChatTypeSupergroup {
 			return
 		}
-		sendMsgPlain(bot, event.Chat.ID, "👋 | Привет! Я успешно добавлен")
+		if event.NewChatMember.MemberStatus() == telego.MemberStatusMember || event.NewChatMember.MemberStatus() == telego.MemberStatusAdministrator {
+			sendMsgPlain(bot, event.Chat.ID, "👋 | Привет! Я успешно добавлен")
+		}
 	}, th.AnyMyChatMember())
 
 	bh.Handle(func(bot *telego.Bot, update telego.Update) {
 		msg := update.Message
-		if msg.Chat.ID != allowedChatID {
+		if msg.Chat.Type != telego.ChatTypeGroup && msg.Chat.Type != telego.ChatTypeSupergroup {
 			return
 		}
 		welcomeMsg := getConfiguredWelcomeMessage()

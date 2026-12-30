@@ -15,10 +15,11 @@ func handleMessage(bot *telego.Bot, update telego.Update) {
 	if msg == nil || msg.From == nil {
 		return
 	}
-	if msg.Chat.ID != allowedChatID {
-		if msg.Chat.Type == telego.ChatTypePrivate {
-			handleIrisPrivateEconomy(bot, msg)
-		}
+	if msg.Chat.Type == telego.ChatTypePrivate {
+		handleIrisPrivateEconomy(bot, msg)
+		return
+	}
+	if msg.Chat.Type != telego.ChatTypeGroup && msg.Chat.Type != telego.ChatTypeSupergroup {
 		return
 	}
 	if err := indexIrisMessage(msg, time.Now()); err != nil {
@@ -65,7 +66,7 @@ func handleMessage(bot *telego.Bot, update telego.Update) {
 // activity, or create another bridge message.
 func handleIrisEditedMessage(bot *telego.Bot, update telego.Update) {
 	msg := update.EditedMessage
-	if msg == nil || msg.From == nil || msg.Chat.ID != allowedChatID {
+	if msg == nil || msg.From == nil || (msg.Chat.Type != telego.ChatTypeGroup && msg.Chat.Type != telego.ChatTypeSupergroup) {
 		return
 	}
 	if err := indexIrisMessage(msg, time.Now()); err != nil {

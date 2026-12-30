@@ -209,7 +209,7 @@ func runIrisTimer(bot *telego.Bot, timer irisTimer) error {
 	if err := json.Unmarshal([]byte(timer.Context), &snapshot); err != nil {
 		return err
 	}
-	if timer.ChatID != allowedChatID || snapshot.User.ID != timer.UserID || snapshot.Chat.ID != timer.ChatID {
+	if timer.ChatID == 0 || snapshot.User.ID != timer.UserID || snapshot.Chat.ID != timer.ChatID {
 		return errors.New("недопустимый контекст таймера")
 	}
 	msg := &telego.Message{MessageID: snapshot.MessageID, Chat: snapshot.Chat, From: &snapshot.User, ReplyToMessage: snapshot.Reply, MessageThreadID: snapshot.ThreadID, Text: timer.Payload}
