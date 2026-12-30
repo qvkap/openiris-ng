@@ -54,6 +54,7 @@ gifts {
 }
 
 command-settings {
+	command "ai_chat" true 0
 	command "ban" true 5
 	command "banlist" true 5
 	command "chat_info" true 0

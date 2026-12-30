@@ -1,0 +1,38 @@
+#!/sbin/openrc-run
+
+description="Local Ollama for OpenIris"
+supervisor=supervise-daemon
+command=/usr/bin/taskset
+command_args="-c ${ollama_cpu:-$(($(nproc) - 1))} /usr/bin/ollama serve"
+command_user=ollama
+directory=/var/lib/ollama
+pidfile=/run/ollama.pid
+supervise_daemon_args="--nicelevel 15"
+respawn_delay=5
+respawn_max=3
+respawn_period=60
+stopgroup=yes
+no_new_privs=yes
+umask=0077
+output_log=/var/log/ollama.log
+error_log=/var/log/ollama.log
+
+export HOME=/var/lib/ollama
+export OLLAMA_HOST=127.0.0.1:11434
+export OLLAMA_MODELS=/var/lib/ollama/models
+export OLLAMA_NO_CLOUD=1
+export OLLAMA_NUM_PARALLEL=2
+export OLLAMA_MAX_LOADED_MODELS=1
+export OLLAMA_KEEP_ALIVE=5m
+export OLLAMA_CONTEXT_LENGTH=2048
+export GOMAXPROCS=2
+
+depend() {
+    need net
+    before openiris
+}
+
+start_pre() {
+    checkpath -d -m 0700 -o ollama "$directory" || return 1
+    checkpath -f -m 0600 -o ollama "$output_log"
+}

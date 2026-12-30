@@ -289,7 +289,7 @@ func TestIrisFilterCommandPrefixCannotBypassAndEditsDoNotReplay(t *testing.T) {
 	}
 	api := &irisAutomationAPI{}
 	bot := irisAutomationBot(t, api)
-	admin := &telego.Message{Chat: telego.Chat{ID: -100123}, From: &telego.User{ID: 10}}
+	admin := &telego.Message{Chat: telego.Chat{ID: -100123, Type: telego.ChatTypeSupergroup}, From: &telego.User{ID: 10}}
 	if err := handleIrisTriggerSettings(bot, admin, "-сайты"); err != nil {
 		t.Fatal(err)
 	}

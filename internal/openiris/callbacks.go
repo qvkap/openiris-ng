@@ -22,6 +22,10 @@ func handleCallbacks(bot *telego.Bot, update telego.Update) {
 	}
 
 	parts := strings.Split(call.Data, "_")
+	if strings.HasPrefix(call.Data, "iv_") {
+		handleIrisVoteCallback(bot, call, msg)
+		return
+	}
 
 	if strings.HasPrefix(call.Data, "marry_") {
 		handleMarriageCallbacks(bot, call, msg, parts)

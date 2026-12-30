@@ -18,6 +18,7 @@ func registerIrisCommands() {
 		moduleMeta{Key: "market", Title: "Локальная биржа", Description: "Виртуальные монеты и голд OpenIris"},
 		moduleMeta{Key: "awards", Title: "Награды", Description: "Медали и награждающие"},
 		moduleMeta{Key: "quotes", Title: "Цитаты", Description: "Локальные стикеры и PNG из сообщений"},
+		moduleMeta{Key: "votes", Title: "Голосования", Description: "Голосования за команды и бан"},
 	)
 	commandsCatalog = append(commandsCatalog,
 		commandMeta{Key: "notes_manage", Module: "notes", Title: "управление заметками", DefaultRank: 3},
@@ -51,6 +52,12 @@ func registerIrisCommands() {
 		commandMeta{Key: "quote_color", Module: "quotes", Title: "цвет цитат", DefaultRank: 0},
 		commandMeta{Key: "themes", Module: "moderation", Title: "темы", DefaultRank: 5},
 		commandMeta{Key: "themes_view", Module: "moderation", Title: "просмотр тем", DefaultRank: 0},
+		commandMeta{Key: "vote_start", Module: "votes", Title: "гк начать", DefaultRank: 1},
+		commandMeta{Key: "ban_vote_start", Module: "votes", Title: "гб начать", DefaultRank: 1},
+		commandMeta{Key: "vote_view", Module: "votes", Title: "гб список", DefaultRank: 0},
+		commandMeta{Key: "vote_cast", Module: "votes", Title: "участие в голосовании", DefaultRank: 0},
+		commandMeta{Key: "vote_cancel", Module: "votes", Title: "отмена голосования", DefaultRank: 0},
+		commandMeta{Key: "ai_chat", Module: "profile", Title: "ии", DefaultRank: 0},
 	)
 }
 
@@ -73,6 +80,7 @@ func initIrisSchema(database *sql.DB) error {
 	queries = append(queries, irisCleanupSchema...)
 	queries = append(queries, irisTriggerSchema...)
 	queries = append(queries, quoteSchema...)
+	queries = append(queries, irisVotesSchema...)
 	tx, err := database.Begin()
 	if err != nil {
 		return err
@@ -90,6 +98,8 @@ func irisExtensionKey(text string) string {
 	line, _, _ := strings.Cut(strings.ToLower(text), "\n")
 	line = strings.TrimSpace(line)
 	switch {
+	case irisVoteCommandKey(text) != "":
+		return irisVoteCommandKey(text)
 	case irisThemeCommandKey(text) != "":
 		return irisThemeCommandKey(text)
 	case irisStarts(line, "q", "цитата"):
@@ -190,6 +200,8 @@ func handleIrisExtension(bot *telego.Bot, msg *telego.Message, text string) bool
 	}
 	var err error
 	switch key {
+	case "vote_start", "ban_vote_start", "vote_view", "vote_cast", "vote_cancel":
+		err = handleIrisVotes(bot, msg, text, key)
 	case "themes", "themes_view":
 		err = handleIrisThemes(bot, msg, text)
 	case "quote", "quote_color", "quote_privacy":

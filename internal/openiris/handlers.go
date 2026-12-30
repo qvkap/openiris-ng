@@ -54,12 +54,29 @@ func handleMessage(bot *telego.Bot, update telego.Update) {
 
 	bridgeForwardTGToXMPP(bot, msg)
 
-	if msg.Text == "" {
+	if msg.Text == "" && !chatAttachment(msg) {
 		return
 	}
-
-	updateUserActivity(msg.From.ID, msg.Chat.ID, msg.From.Username, buildDisplayName(msg.From.FirstName, msg.From.LastName, msg.From.Username))
-	dispatchIrisText(bot, msg, msg.Text)
+	if msg.Text != "" {
+		updateUserActivity(msg.From.ID, msg.Chat.ID, msg.From.Username, buildDisplayName(msg.From.FirstName, msg.From.LastName, msg.From.Username))
+	}
+	if localChat.handleMention(update.Context(), bot, msg, username) || (msg.Text != "" && dispatchIrisText(bot, msg, msg.Text)) {
+		return
+	}
+	// Reply commands (including /q) take precedence over conversation. Only
+	// use the original author's ID for routing; never include the reply text.
+	parent := msg.ReplyToMessage
+	if meUser != nil && meUser.ID != 0 && parent != nil && parent.From != nil && parent.From.ID == meUser.ID {
+		text := strings.TrimSpace(chatText(msg))
+		if !strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "@") {
+			localChat.answer(update.Context(), bot, msg, text)
+			return
+		}
+	}
+	// Unaddressed messages may only trigger a local one-liner, never a tool.
+	if chatInsult(msg.Text) && canUserAccessCommand(msg.Chat.ID, msg.From.ID, "ai_chat", bot) {
+		localChat.retort(bot, msg)
+	}
 }
 
 // Edits are checked for filter violations but never replay commands, accrue
@@ -134,7 +151,7 @@ func handleCustomRPCommand(bot *telego.Bot, msg *telego.Message, cmd string) boo
 	if msg.ReplyToMessage == nil || msg.ReplyToMessage.From == nil {
 		return false
 	}
-	if !canUseCommand(bot, msg, "rp_custom") {
+	if !canUserAccessCommand(msg.Chat.ID, msg.From.ID, "rp_custom", bot) {
 		return false
 	}
 

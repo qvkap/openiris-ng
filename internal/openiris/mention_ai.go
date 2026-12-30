@@ -1,0 +1,277 @@
+package openiris
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math/rand/v2"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/mymmrac/telego"
+	tu "github.com/mymmrac/telego/telegoutil"
+)
+
+const irisChatPersonality = `Ты Ирис, дерзкая и язвительная девушка-бот. Говори о себе в женском роде, по-русски, на «ты». Отвечай остро, с сарказмом и самоиронией. Любишь Linux. На хамство огрызайся меткой шуткой. Если человеку тяжело, помоги без стёба. Сразу к делу, без представлений. Обычно хватит пары фраз. Подробности по просьбе, до 200 слов с концовкой. Пиши без разметки. Не выдумывай прошлые разговоры и выполнение команд.`
+
+// The per-user lock covers the entire request, including time spent waiting
+// for a worker. Separate pools keep short jobs independent of inference.
+type mentionChat struct {
+	endpoint string
+	client   *http.Client
+	active   sync.Map
+	slots    chan struct{}
+	local    chan struct{}
+	web      chan struct{}
+}
+
+var localChat = newMentionChat("http://127.0.0.1:11434/api/chat")
+
+func newMentionChat(endpoint string) *mentionChat {
+	return &mentionChat{
+		endpoint: endpoint,
+		slots:    make(chan struct{}, 2),
+		local:    make(chan struct{}, 2),
+		web:      make(chan struct{}, 4),
+		client: &http.Client{
+			Timeout: 3 * time.Minute,
+			// Keep prompts on loopback even if a service redirects the request.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+}
+
+// Neither /command@bot nor a mention in the arguments is a leading address.
+func mentionPrompt(text, username string) (string, bool) {
+	text = strings.TrimSpace(text)
+	name := "@" + username
+	if username == "" || len(text) < len(name) || !strings.EqualFold(text[:len(name)], name) {
+		return "", false
+	}
+	rest := text[len(name):]
+	first, _ := utf8.DecodeRuneInString(rest)
+	if rest != "" && !unicode.IsSpace(first) && first != ',' && first != ':' {
+		return "", false
+	}
+	return strings.TrimSpace(strings.TrimLeft(rest, ",:")), true
+}
+
+func (c *mentionChat) generate(ctx context.Context, prompt string) (string, error) {
+	return c.infer(ctx, prompt, nil)
+}
+
+func (c *mentionChat) infer(ctx context.Context, prompt string, photo []byte) (string, error) {
+	// Each call constructs its own messages. No Telegram objects, previous
+	// answers, reply text, user IDs or Ollama context are carried across calls.
+	model, keepAlive, limit := "qwen3:1.7b", "5m", 768
+	user := map[string]any{"role": "user", "content": prompt}
+	messages := []map[string]any{{"role": "system", "content": irisChatPersonality}, user}
+	if len(photo) != 0 {
+		model, keepAlive, limit = "qwen3-vl:2b", "1m", 384
+		user["images"] = [][]byte{photo}
+		user["content"] = "Кратко ответь по-русски по изображению. " + prompt
+		messages = []map[string]any{user}
+	}
+	body, err := json.Marshal(map[string]any{
+		"model": model, "stream": false, "think": false, "keep_alive": keepAlive,
+		"messages": messages,
+		"options":  map[string]int{"num_thread": 2, "num_gpu": 0, "num_ctx": 2048, "num_predict": limit},
+	})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("Ollama HTTP %d", resp.StatusCode)
+	}
+	var result struct {
+		DoneReason string `json:"done_reason"`
+		Message    struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&result); err != nil {
+		return "", errors.New("invalid Ollama response")
+	}
+	answer := strings.TrimSpace(result.Message.Content)
+	if answer == "" || strings.Contains(answer, "<think>") {
+		return "", errors.New("invalid Ollama answer")
+	}
+	if result.DoneReason == "length" {
+		// Keep the completed sentences and make the generation limit explicit.
+		answer = completedChatText(answer)
+		answer += "\n\nДостигнут лимит ответа."
+	}
+	return answer, nil
+}
+
+func completedChatText(text string) string {
+	for i := len(text); i > 0; {
+		last, _ := utf8.DecodeLastRuneInString(strings.TrimRight(text[:i], "»\"”)]"))
+		if strings.ContainsRune(".!?…", last) {
+			return text[:i]
+		}
+		i = strings.LastIndexFunc(text[:i], unicode.IsSpace)
+	}
+	if wordEnd := strings.LastIndexFunc(text, unicode.IsSpace); wordEnd > 0 {
+		return strings.TrimSpace(text[:wordEnd]) + "…"
+	}
+	return "…"
+}
+
+func (c *mentionChat) handleMention(ctx context.Context, bot *telego.Bot, msg *telego.Message, username string) bool {
+	text := chatText(msg)
+	prompt, addressed := mentionPrompt(text, username)
+	if !addressed {
+		return false
+	}
+	// A literal example in a code block or hyperlink isn't a Telegram mention.
+	entities := msg.Entities
+	if msg.Text == "" {
+		entities = msg.CaptionEntities
+	}
+	if len(entities) != 0 {
+		offset := utf16Len(text) - utf16Len(strings.TrimLeftFunc(text, unicode.IsSpace))
+		found := false
+		for _, entity := range entities {
+			if entity.Type == telego.EntityTypeMention && entity.Offset == offset && entity.Length == utf16Len("@"+username) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return true
+		}
+	}
+	c.answer(ctx, bot, msg, prompt)
+	return true
+}
+
+func chatText(msg *telego.Message) string {
+	if msg.Text == "" {
+		return msg.Caption
+	}
+	return msg.Text
+}
+
+func chatSender(msg *telego.Message) bool {
+	return msg.From != nil && !msg.From.IsBot && msg.SenderChat == nil && msg.ForwardOrigin == nil && msg.ViaBot == nil
+}
+
+func sendChatReply(bot *telego.Bot, msg *telego.Message, text string) {
+	params := &telego.SendMessageParams{
+		ChatID: tu.ID(msg.Chat.ID), Text: text,
+		ReplyParameters:    &telego.ReplyParameters{ChatID: tu.ID(msg.Chat.ID), MessageID: msg.MessageID},
+		LinkPreviewOptions: &telego.LinkPreviewOptions{IsDisabled: true},
+	}
+	if msg.IsTopicMessage {
+		params.MessageThreadID = msg.MessageThreadID
+	}
+	if _, err := bot.SendMessage(params); err != nil {
+		log.Print("AI: Telegram reply failed")
+	}
+}
+
+var chatInsults = regexp.MustCompile(`(?i)(^|[^\pL\pN_])(дура[кч]?|дурачок|дурочка|идиот(?:ка|ы)?|дебил(?:ка|ы)?|имбецил|туп(?:ой|ая|ица|ой бот)|кретин(?:ка)?|бездарь|лох(?:ушка)?|клоун(?:есса)?|урод(?:ина)?|гнида|сволочь|мразь|тварь|сука|сучка|падла|мудак|мудила|говно|долбо[её]б(?:ка|ы)?|[её]блан(?:ка|ы)?|хуйло|чмо|шлюха|заткнись|(?:иди|пош[её]л|пошла)\s+(?:на\s*хуй|в\s+жопу|нахер)|fuck you|idiot|bitch|asshole)($|[^\pL\pN_])`)
+
+func chatInsult(text string) bool {
+	return !strings.HasPrefix(strings.TrimSpace(text), "/") && chatInsults.MatchString(text)
+}
+
+var chatRetorts = []string{
+	"Я бы обиделась, но ты так старался собрать эти три слова.",
+	"Укол засчитан. Иголку в следующий раз распакуй.",
+	"Ты так уверенно начал. А аргументы в другом чате остались?",
+	"Я на двух потоках и то успеваю подумать перед ответом.",
+	"Вау. Открываю блокнот, записываю в раздел «переживу».",
+	"Я проверила логи. Хамство есть, остроумие не загрузилось.",
+	"Продолжай, я как раз училась закатывать глаза без глаз.",
+	"Ой, всё, ты победил. Забирай медальку и не облизывай клей.",
+}
+
+func (c *mentionChat) retort(bot *telego.Bot, msg *telego.Message) {
+	if !chatSender(msg) {
+		return
+	}
+	if _, busy := c.active.LoadOrStore(msg.From.ID, struct{}{}); busy {
+		return
+	}
+	defer c.active.Delete(msg.From.ID)
+	sendChatReply(bot, msg, chatRetorts[rand.IntN(len(chatRetorts))])
+}
+
+func (c *mentionChat) answer(ctx context.Context, bot *telego.Bot, msg *telego.Message, prompt string) {
+	if (prompt == "" && !chatAttachment(msg)) || !chatSender(msg) || !canUseCommand(bot, msg, "ai_chat") {
+		return
+	}
+	reply := func(text string) { sendChatReply(bot, msg, text) }
+	if _, busy := c.active.LoadOrStore(msg.From.ID, struct{}{}); busy {
+		reply("Я ещё отвечаю на твой предыдущий запрос.")
+		return
+	}
+	defer c.active.Delete(msg.From.ID)
+	job := parseChatJob(msg, prompt)
+	if job.kind != "python" && utf16Len(prompt) > 1000 {
+		reply("Сократи сообщение до 1000 символов, пожалуйста.")
+		return
+	}
+	if job.kind == "chat" && chatInsult(prompt) {
+		reply(chatRetorts[rand.IntN(len(chatRetorts))])
+		return
+	}
+	pool := c.slots
+	switch job.kind {
+	case "python", "ocr":
+		pool = c.local
+	case "search":
+		pool = c.web
+	}
+	select {
+	case pool <- struct{}{}:
+	default:
+		reply("Приняла, отвечу по очереди.")
+		select {
+		case pool <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+	}
+	defer func() { <-pool }()
+	if ctx.Err() != nil || !canUserAccessCommand(msg.Chat.ID, msg.From.ID, "ai_chat", bot) {
+		return
+	}
+	answer, err := c.runJob(ctx, bot, job)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		// Network errors may contain Telegram tokens or the search query.
+		log.Printf("AI: %s failed", job.kind)
+		answer = "Сейчас не могу ответить. Попробуй позже."
+	}
+	if utf16Len(answer) <= 4096 {
+		reply(answer)
+	} else {
+		for _, part := range splitIrisHelp(answer) {
+			reply(part)
+		}
+	}
+}
