@@ -83,18 +83,19 @@ func TestTelegramImageFallback(t *testing.T) {
 		fmt.Fprint(w, `{"message":{"content":"Фото получено"}}`)
 	}))
 	defer server.Close()
-	c := newMentionChat(server.URL)
+	c := newMentionChat("invalid")
+	c.visionEndpoint = server.URL
 	got, err := c.runJob(ctx, bot, job)
-	if err != nil || got != "Фото получено" {
-		t.Fatalf("fallback: %q %v", got, err)
+	if err != nil || got.text != "Фото получено" || got.quote != "" {
+		t.Fatalf("fallback: %q %v", got.text, err)
 	}
 	if _, err := downloadTGFileBytes(ctx, bot, "medium"); err != nil || lookups.Load() != 2 {
 		t.Fatal("bridge did not share the lookup")
 	}
 	for _, id := range []string{"large", "huge"} {
 		got, err = c.runJob(ctx, bot, chatJob{kind: "vision", fileID: id})
-		if err != nil || strings.Contains(got, "5 МиБ") != (id == "huge") {
-			t.Errorf("%s: %s, %v", id, got, err)
+		if err != nil || strings.Contains(got.text, "5 МиБ") != (id == "huge") {
+			t.Errorf("%s: %s, %v", id, got.text, err)
 		}
 	}
 }

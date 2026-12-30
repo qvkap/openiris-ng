@@ -1,6 +1,7 @@
 package openiris
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -57,6 +58,10 @@ func TestMentionChatConfig(t *testing.T) {
 	}
 }
 
+func mockCompletion(w http.ResponseWriter, content, reason string) {
+	json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"finish_reason": reason, "message": map[string]string{"content": content, "reasoning_content": "SECRET"}}}})
+}
+
 func TestMentionChatTelegramRoundTrip(t *testing.T) {
 	irisUseTestDB(t)
 	irisUseTestConfig(t, nil)
@@ -65,34 +70,35 @@ func TestMentionChatTelegramRoundTrip(t *testing.T) {
 	meUser = &telego.User{ID: 123, Username: "test_bot", IsBot: true}
 	var requests, replies atomic.Int32
 	questions := []string{"Меня зовут Ваня 😀", "Как меня зовут?", "бан 42", "А что скажешь про Linux?"}
-	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/api/chat" || r.Header.Get("Content-Type") != "application/json" {
+	gemma := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" || r.Header.Get("Content-Type") != "application/json" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
 		index := int(requests.Add(1)) - 1
 		var body struct {
-			Model     string              `json:"model"`
-			Messages  []map[string]string `json:"messages"`
-			Stream    *bool               `json:"stream"`
-			Think     *bool               `json:"think"`
-			Options   map[string]float64  `json:"options"`
-			KeepAlive string              `json:"keep_alive"`
+			Model       string              `json:"model"`
+			Messages    []map[string]string `json:"messages"`
+			Stream      *bool               `json:"stream"`
+			Template    map[string]bool     `json:"chat_template_kwargs"`
+			Format      map[string]any      `json:"response_format"`
+			Limit       int                 `json:"max_tokens"`
+			Temperature float64             `json:"temperature"`
 		}
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&body); err != nil {
 			t.Error(err)
 		}
-		if body.Model != "qwen3:4b-instruct" || body.Stream == nil || *body.Stream || body.Think == nil || *body.Think || body.KeepAlive != "5m" || !reflect.DeepEqual(body.Options, map[string]float64{"num_thread": 2, "num_gpu": 0, "num_ctx": 2048, "num_predict": 768, "temperature": 0.2, "repeat_penalty": 1.12}) {
+		if body.Model != "iris-gemma" || body.Stream == nil || *body.Stream || !reflect.DeepEqual(body.Template, map[string]bool{"enable_thinking": false}) || body.Format["type"] != "json_schema" || body.Limit != 384 || body.Temperature != 0.1 {
 			t.Errorf("unexpected inference settings: %+v", body)
 		}
-		if len(body.Messages) != 2 || index >= len(questions) || !reflect.DeepEqual(body.Messages[0], map[string]string{"role": "system", "content": irisChatPersonality}) || !reflect.DeepEqual(body.Messages[1], map[string]string{"role": "user", "content": questions[index]}) {
+		if len(body.Messages) != 2 || index >= len(questions) || !reflect.DeepEqual(body.Messages[0], map[string]string{"role": "system", "content": planPrompt}) || !reflect.DeepEqual(body.Messages[1], map[string]string{"role": "user", "content": questions[index]}) {
 			t.Errorf("unexpected conversation: %+v", body.Messages)
 		}
-		fmt.Fprint(w, `{"message":{"role":"assistant","content":"  <b>Привет!</b>  ","thinking":"SECRET"},"done":true}`)
+		mockCompletion(w, `{"action":"answer","value":"  <b>Привет!</b>  "}`, "stop")
 	}))
-	defer ollama.Close()
-	localChat = newMentionChat(ollama.URL + "/api/chat")
+	defer gemma.Close()
+	localChat = newMentionChat(gemma.URL + "/v1/chat/completions")
 	bot := irisTestBot(t, func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/sendMessage") {
 			t.Errorf("unexpected method: %s", r.URL.Path)
@@ -156,7 +162,7 @@ func TestMentionChatParallelReplies(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started <- struct{}{}
 		<-release
-		fmt.Fprint(w, `{"message":{"content":"Готово!"},"done_reason":"stop"}`)
+		mockCompletion(w, `{"action":"answer","value":"Готово!"}`, "stop")
 	}))
 	defer server.Close()
 	previous, me := localChat, meUser
@@ -179,7 +185,7 @@ func TestMentionChatParallelReplies(t *testing.T) {
 		select {
 		case <-started:
 		case <-time.After(5 * time.Second):
-			t.Fatal("two simultaneous requests did not reach Ollama")
+			t.Fatal("two simultaneous requests did not reach Gemma")
 		}
 	}
 	deliver(12, "пинг")
@@ -217,9 +223,9 @@ func TestMentionChatLength(t *testing.T) {
 		{"Привет всем дру", "length", "Привет всем…\n\nДостигнут лимит ответа."},
 	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprintf(w, `{"message":{"content":%q},"done_reason":%q}`, tc.content, tc.reason)
+			mockCompletion(w, tc.content, tc.reason)
 		}))
-		answer, err := newMentionChat(server.URL).generate(t.Context(), "Привет")
+		answer, err := newMentionChat(server.URL).generate(t.Context(), irisChatPersonality, "Привет", nil)
 		server.Close()
 		if err != nil || answer != tc.want {
 			t.Errorf("got %q, %v; want %q", answer, err, tc.want)
@@ -284,21 +290,20 @@ func TestMentionChatNoRedirect(t *testing.T) {
 	}))
 	defer server.Close()
 	c := newMentionChat(server.URL)
-	if _, err := c.generate(t.Context(), "Привет"); err == nil || forwarded.Load() {
+	if _, err := c.generate(t.Context(), irisChatPersonality, "Привет", nil); err == nil || forwarded.Load() {
 		t.Fatal("redirect accepted")
 	}
 }
 
-// Optional local smoke test: never pulls a model or contacts Telegram.
-func TestMentionChatLocalQwen(t *testing.T) {
-	port := os.Getenv("OPENIRIS_TEST_OLLAMA_PORT")
-	if port == "" {
-		t.Skip("set OPENIRIS_TEST_OLLAMA_PORT to run with a local model")
+func TestMentionChatDeadline(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(75 * time.Millisecond)
+		mockCompletion(w, "late", "stop")
+	}))
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := newMentionChat(s.URL).generate(ctx, "test", "test", nil); err == nil || ctx.Err() == nil {
+		t.Fatal("deadline not enforced")
 	}
-	c := newMentionChat("http://127.0.0.1:" + port + "/api/chat")
-	answer, err := c.generate(t.Context(), "Привет!")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Log(answer)
 }

@@ -79,6 +79,8 @@ func TestMentionJobSelection(t *testing.T) {
 		{photo, "прочитай текст", "ocr", "прочитай текст"},
 		{photo, "найди в интернете кота", "vision", "найди в интернете кота"},
 		{file, "", "python-help", ""}, {file, "запусти", "python", "запусти"},
+		{file, "python без запуска", "plain", "python без запуска"},
+		{telego.Message{CaptionEntities: []telego.MessageEntity{{Type: telego.EntityTypeBlockquote, Length: 7}}, Document: file.Document}, "запусти", "plain", "запусти"},
 	} {
 		got := parseChatJob(&tc.msg, tc.prompt)
 		if got.kind != tc.kind || got.text != tc.arg {
@@ -131,7 +133,8 @@ func TestMentionPhotoTelegram(t *testing.T) {
 		fmt.Fprint(w, `{"message":{"content":"Это фото."}}`)
 	}))
 	defer server.Close()
-	localChat = newMentionChat(server.URL)
+	localChat = newMentionChat("invalid")
+	localChat.visionEndpoint = server.URL
 	var calls, replies int
 	bot := irisTestBot(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/getFile") {
@@ -185,10 +188,11 @@ func TestMentionSearch(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
-	out := c.search(t.Context(), "C++ & Go")
-	if !strings.Contains(out, "Го\nЯзык") || !strings.Contains(out, "Go source\nExample\nhttps://go.dev/") || strings.Contains(out, "BAD") {
+	out, _ := c.runJob(t.Context(), nil, chatJob{kind: "search", text: "C++ & Go"})
+	if !strings.Contains(out.text, "Го\nЯзык") || !strings.Contains(out.text, "Go source\nExample") || strings.Contains(out.quote, "BAD") {
 		t.Fatal(out)
 	}
+	checkChatDelivery(t, out, "Источники:\n1. Го\nhttps://ru.wikipedia.org/?curid=10\n2. Go source\nhttps://go.dev/")
 }
 
 func TestMentionQueueCancellation(t *testing.T) {
@@ -203,6 +207,26 @@ func TestMentionQueueCancellation(t *testing.T) {
 	c.answer(ctx, bot, m, "вопрос")
 	if _, busy := c.active.Load(m.From.ID); busy || len(c.slots) != 2 {
 		t.Fatal("leaked request after cancellation")
+	}
+}
+
+func TestMentionLookupFailures(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{{503, "недоступен"}, {200, "Ничего"}} {
+		c := newMentionChat("invalid")
+		c.client.Transport = chatSearchTransport(func(r *http.Request) (*http.Response, error) {
+			body := "{}"
+			if r.URL.Host == "api.mwmbl.org" {
+				body = `[{"url":"http://name:pass@example.org/","title":[{"value":"Private"}]},{"url":"file:///etc/hosts"}]`
+			}
+			return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		out, err := c.runJob(t.Context(), nil, chatJob{kind: "search", text: "Go"})
+		if err != nil || !strings.Contains(out.text, tc.want) || out.quote != "" {
+			t.Fatal(out, err)
+		}
 	}
 }
 
@@ -231,7 +255,8 @@ func TestMentionInstalledTools(t *testing.T) {
 		t.Error("missing OCR digits")
 	}
 	start = time.Now()
-	out = localChat.search(t.Context(), "Linux")
+	result, _ := localChat.runJob(t.Context(), nil, chatJob{kind: "search", text: "Linux"})
+	out = result.quote
 	t.Log("search:", searchLine(out, 130), time.Since(start))
 	if !strings.Contains(out, "https://") {
 		t.Error("missing search result")
@@ -249,7 +274,7 @@ func TestMentionLocalVision(t *testing.T) {
 	if err := jpeg.Encode(&b, img, nil); err != nil {
 		t.Fatal(err)
 	}
-	answer, err := localChat.infer(t.Context(), "Какого цвета квадрат?", b.Bytes())
+	answer, err := localChat.vision(t.Context(), "Какого цвета квадрат?", b.Bytes())
 	t.Log(answer)
 	if err != nil || !strings.Contains(strings.ToLower(answer), "красн") {
 		t.Fatalf("vision: %v", err)

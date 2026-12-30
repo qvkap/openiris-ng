@@ -23,30 +23,37 @@ import (
 
 const irisChatPersonality = `Ты Ирис, язвительная девушка-бот. По-русски, на «ты», с сухим юмором. При трудностях помоги без стёба. Ответь прямо, обычно одной фразой. Не представляйся. Исправляй ложные предпосылки. Не знаешь — скажи, не выдумывай. Видишь только это сообщение, без истории и свежих данных. Не приписывай себе действия.`
 
+const plainPrompt = irisChatPersonality + ` Отвечай без инструментов. Когда объясняешь код, покажи ожидаемый вывод дословно. Числа записывай цифрами, не словами.`
+
 const (
-	chatModel   = "qwen3:4b-instruct"
-	visionModel = "qwen3-vl:2b"
+	chatModel    = "iris-gemma"
+	textEndpoint = "http://127.0.0.1:8082/v1/chat/completions"
+	visionModel  = "qwen3-vl:2b"
 )
 
 // The per-user lock covers the entire request, including time spent waiting
 // for a worker. Separate pools keep short jobs independent of inference.
 type mentionChat struct {
-	endpoint string
-	client   *http.Client
-	active   sync.Map
-	slots    chan struct{}
-	local    chan struct{}
-	web      chan struct{}
+	endpoint       string
+	visionEndpoint string
+	python         func(context.Context, string) string
+	client         *http.Client
+	active         sync.Map
+	slots          chan struct{}
+	local          chan struct{}
+	web            chan struct{}
 }
 
-var localChat = newMentionChat("http://127.0.0.1:11434/api/chat")
+var localChat = newMentionChat(textEndpoint)
 
 func newMentionChat(endpoint string) *mentionChat {
 	return &mentionChat{
-		endpoint: endpoint,
-		slots:    make(chan struct{}, 2),
-		local:    make(chan struct{}, 2),
-		web:      make(chan struct{}, 4),
+		endpoint:       endpoint,
+		visionEndpoint: "http://127.0.0.1:11434/api/chat",
+		python:         runChatPython,
+		slots:          make(chan struct{}, 2),
+		local:          make(chan struct{}, 2),
+		web:            make(chan struct{}, 4),
 		client: &http.Client{
 			Timeout: 3 * time.Minute,
 			// Keep prompts on loopback even if a service redirects the request.
@@ -70,42 +77,71 @@ func mentionPrompt(text, username string) (string, bool) {
 	return strings.TrimSpace(strings.TrimLeft(rest, ",:")), true
 }
 
-func (c *mentionChat) generate(ctx context.Context, prompt string) (string, error) {
-	return c.infer(ctx, prompt, nil)
-}
-
-func (c *mentionChat) infer(ctx context.Context, prompt string, photo []byte) (string, error) {
-	// Each call constructs its own messages. No Telegram objects, previous
-	// answers, reply text, user IDs or Ollama context are carried across calls.
-	model, keepAlive, limit := chatModel, "5m", 768
-	user := map[string]any{"role": "user", "content": prompt}
-	messages := []map[string]any{{"role": "system", "content": irisChatPersonality}, user}
-	if len(photo) != 0 {
-		model, keepAlive, limit = visionModel, "1m", 768
-		user["images"] = [][]byte{photo}
-		user["content"] = "Кратко ответь по-русски по изображению. " + prompt
-		messages = []map[string]any{user}
-	}
-	body, err := json.Marshal(map[string]any{
-		"model": model, "stream": false, "think": false, "keep_alive": keepAlive,
-		"messages": messages,
-		"options":  map[string]any{"num_thread": 2, "num_gpu": 0, "num_ctx": 2048, "num_predict": limit, "temperature": 0.2, "repeat_penalty": 1.12},
-	})
+func (c *mentionChat) postInference(ctx context.Context, endpoint string, payload, result any) error {
+	body, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("Ollama HTTP %d", resp.StatusCode)
+		return fmt.Errorf("inference HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
+	if err != nil || len(data) > 64<<10 || json.Unmarshal(data, result) != nil {
+		return errors.New("invalid inference response")
+	}
+	return nil
+}
+
+func (c *mentionChat) generate(ctx context.Context, system, prompt string, format any) (string, error) {
+	payload := map[string]any{
+		"model": chatModel, "stream": false, "temperature": 0.1, "max_tokens": 384,
+		"messages":             []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": prompt}},
+		"chat_template_kwargs": map[string]bool{"enable_thinking": false},
+	}
+	if format != nil {
+		payload["response_format"] = format
+	}
+	var result struct {
+		Choices []struct {
+			Finish  string `json:"finish_reason"`
+			Message struct{ Content string }
+		}
+	}
+	if err := c.postInference(ctx, c.endpoint, payload, &result); err != nil {
+		return "", err
+	}
+	if len(result.Choices) != 1 {
+		return "", errors.New("expected one choice")
+	}
+	choice := result.Choices[0]
+	answer := strings.TrimSpace(choice.Message.Content)
+	if answer == "" || strings.Contains(answer, "<think>") || strings.Contains(answer, "<|channel>") || strings.Contains(answer, "<channel|") {
+		return "", errors.New("invalid text response")
+	}
+	if choice.Finish == "length" && format == nil {
+		return completedChatText(answer) + "\n\nДостигнут лимит ответа.", nil
+	}
+	if choice.Finish != "stop" {
+		return "", errors.New("incomplete text response")
+	}
+	return answer, nil
+}
+
+func (c *mentionChat) vision(ctx context.Context, prompt string, photo []byte) (string, error) {
+	payload := map[string]any{
+		"model": visionModel, "stream": false, "think": false, "keep_alive": "1m",
+		"messages": []map[string]any{{"role": "user", "content": "Кратко ответь по-русски по изображению. " + prompt, "images": [][]byte{photo}}},
+		"options":  map[string]any{"num_thread": 2, "num_gpu": 0, "num_ctx": 2048, "num_predict": 768, "temperature": 0.2, "repeat_penalty": 1.12},
 	}
 	var result struct {
 		DoneReason string `json:"done_reason"`
@@ -113,8 +149,8 @@ func (c *mentionChat) infer(ctx context.Context, prompt string, photo []byte) (s
 			Content string `json:"content"`
 		} `json:"message"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&result); err != nil {
-		return "", errors.New("invalid Ollama response")
+	if err := c.postInference(ctx, c.visionEndpoint, payload, &result); err != nil {
+		return "", err
 	}
 	answer := strings.TrimSpace(result.Message.Content)
 	if answer == "" || strings.Contains(answer, "<think>") {
@@ -179,20 +215,6 @@ func chatText(msg *telego.Message) string {
 
 func chatSender(msg *telego.Message) bool {
 	return msg.From != nil && !msg.From.IsBot && msg.SenderChat == nil && msg.ForwardOrigin == nil && msg.ViaBot == nil
-}
-
-func sendChatReply(bot *telego.Bot, msg *telego.Message, text string) {
-	params := &telego.SendMessageParams{
-		ChatID: tu.ID(msg.Chat.ID), Text: text,
-		ReplyParameters:    &telego.ReplyParameters{ChatID: tu.ID(msg.Chat.ID), MessageID: msg.MessageID},
-		LinkPreviewOptions: &telego.LinkPreviewOptions{IsDisabled: true},
-	}
-	if msg.IsTopicMessage {
-		params.MessageThreadID = msg.MessageThreadID
-	}
-	if _, err := bot.SendMessage(params); err != nil {
-		log.Print("AI: Telegram reply failed")
-	}
 }
 
 // Telegram clears typing after five seconds. Avoid a second API call for
@@ -289,8 +311,10 @@ func (c *mentionChat) answer(ctx context.Context, bot *telego.Bot, msg *telego.M
 	if ctx.Err() != nil || !canUserAccessCommand(msg.Chat.ID, msg.From.ID, "ai_chat", bot) {
 		return
 	}
-	stopTyping := startChatTyping(ctx, bot, msg)
-	answer, err := c.runJob(ctx, bot, job)
+	work, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	stopTyping := startChatTyping(work, bot, msg)
+	answer, err := c.runJob(work, bot, job)
 	stopTyping()
 	if ctx.Err() != nil {
 		return
@@ -298,13 +322,7 @@ func (c *mentionChat) answer(ctx context.Context, bot *telego.Bot, msg *telego.M
 	if err != nil {
 		// Network errors may contain Telegram tokens or the search query.
 		log.Printf("AI: %s failed", job.kind)
-		answer = "Сейчас не могу ответить. Попробуй позже."
+		answer = plainChat("Сейчас не могу ответить. Попробуй позже.")
 	}
-	if utf16Len(answer) <= 4096 {
-		reply(answer)
-	} else {
-		for _, part := range splitIrisHelp(answer) {
-			reply(part)
-		}
-	}
+	answer.send(bot, msg)
 }

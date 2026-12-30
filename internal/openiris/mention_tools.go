@@ -46,10 +46,23 @@ var (
 	chatOCRPrefix    = regexp.MustCompile(`(?i)^(?:ocr|прочти|прочитай|распознай|перепиши|извлеки текст|что (?:тут |здесь |там )?написано)(?:[\s:?!.,]+|$)`)
 )
 
-// Only a direct request can select a tool. Neither model output nor text
-// extracted from images, search results or replies is ever dispatched.
+// Explicit commands and attachments bypass the text planner entirely.
 func parseChatJob(msg *telego.Message, prompt string) chatJob {
 	job := chatJob{kind: "chat", text: prompt}
+	entities := msg.Entities
+	if msg.Text == "" {
+		entities = msg.CaptionEntities
+	}
+	for _, e := range entities {
+		if e.Type == telego.EntityTypeBlockquote || e.Type == "expandable_blockquote" {
+			job.kind = "plain"
+			return job
+		}
+	}
+	if noTools.MatchString(prompt) {
+		job.kind = "plain"
+		return job
+	}
 	if chatAttachment(msg) {
 		if len(msg.Photo) == 0 && strings.EqualFold(filepath.Ext(msg.Document.FileName), ".py") {
 			if chatPythonPrefix.MatchString(prompt) || strings.EqualFold(prompt, "запусти") || strings.EqualFold(prompt, "выполни") {
@@ -91,38 +104,42 @@ func parseChatJob(msg *telego.Message, prompt string) chatJob {
 	return job
 }
 
-func (c *mentionChat) runJob(ctx context.Context, bot *telego.Bot, job chatJob) (string, error) {
+func (c *mentionChat) runJob(ctx context.Context, bot *telego.Bot, job chatJob) (chatResult, error) {
 	switch job.kind {
+	case "plain":
+		answer, err := c.generate(ctx, plainPrompt, job.text, nil)
+		return plainChat(answer), err
 	case "search":
-		return c.search(ctx, job.text), nil
+		hits, problem := c.lookup(ctx, job.text)
+		return c.searchResult(ctx, "", hits, problem), nil
 	case "python-help":
-		return "Чтобы выполнить файл .py, напиши в подписи: @имя_бота запусти.", nil
+		return plainChat("Чтобы выполнить файл .py, напиши в подписи: @имя_бота запусти."), nil
 	case "python":
 		if job.fileID != "" {
 			data, err := c.download(ctx, bot, job.fileID, 16<<10)
 			if err != nil && !errors.Is(err, errTelegramFileSize) {
-				return "Telegram не отдал файл. Пришли его ещё раз.", nil
+				return plainChat("Telegram не отдал файл. Пришли его ещё раз."), nil
 			}
 			if err != nil || !utf8.Valid(data) {
-				return "Нужен файл .py в UTF-8 до 16 КиБ.", nil
+				return plainChat("Нужен файл .py в UTF-8 до 16 КиБ."), nil
 			}
 			job.text = string(data)
 		}
 		if job.text == "" {
-			return "Пример: py print(sum(range(10)))", nil
+			return plainChat("Пример: py print(sum(range(10)))"), nil
 		}
-		return runChatPython(ctx, job.text), nil
+		return c.pythonResult(ctx, job.text), nil
 	case "vision", "ocr":
 		data, err := c.download(ctx, bot, job.fileID, 5<<20)
 		if err != nil && job.fallbackID != "" && ctx.Err() == nil {
 			data, err = c.download(ctx, bot, job.fallbackID, 5<<20)
 		}
 		if errors.Is(err, errTelegramFileSize) {
-			return "Картинка больше 5 МиБ. Пришли её как сжатое фото.", nil
+			return plainChat("Картинка больше 5 МиБ. Пришли её как сжатое фото."), nil
 		}
 		if err != nil {
 			log.Print("AI: image download failed after Telegram lookup")
-			return "Telegram не отдал картинку. Попробуй отправить её ещё раз как фото.", nil
+			return plainChat("Telegram не отдал картинку. Попробуй отправить её ещё раз как фото."), nil
 		}
 		side := 384
 		if job.kind == "ocr" {
@@ -130,20 +147,24 @@ func (c *mentionChat) runJob(ctx context.Context, bot *telego.Bot, job chatJob) 
 		}
 		photo, err := prepareChatPhoto(data, side)
 		if err != nil {
-			return "Нужна картинка JPEG, PNG или WebP до 12 мегапикселей.", nil
+			return plainChat("Нужна картинка JPEG, PNG или WebP до 12 мегапикселей."), nil
 		}
 		if job.kind == "ocr" {
-			return readChatText(ctx, photo), nil
+			return plainChat(readChatText(ctx, photo)), nil
 		}
-		answer, err := c.infer(ctx, job.text, photo)
+		answer, err := c.vision(ctx, job.text, photo)
 		if err != nil && ctx.Err() == nil {
 			log.Print("AI: vision inference failed")
-			return "Картинку получила, но не смогла разобрать. Если нужен текст, пришли её с подписью «прочитай текст» ответом на моё сообщение.", nil
+			return plainChat("Картинку получила, но не смогла разобрать. Если нужен текст, пришли её с подписью «прочитай текст» ответом на моё сообщение."), nil
 		}
-		return answer, err
+		return plainChat(answer), err
 	default:
-		return c.generate(ctx, job.text)
+		return c.plan(ctx, job.text)
 	}
+}
+
+func (c *mentionChat) pythonResult(ctx context.Context, script string) chatResult {
+	return chatResult{text: c.python(ctx, script), quote: script}
 }
 
 func (c *mentionChat) download(ctx context.Context, bot *telego.Bot, id string, limit int64) ([]byte, error) {

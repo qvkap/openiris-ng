@@ -5,7 +5,7 @@ open-source replacement for [Iris | Чат-менеджер](https://t.me/@iris_
 - [telego](https://github.com/mymmrac/telego)
 - [kdl](https://kdl.dev) with [kdl-go](https://github.com/sblinch/kdl-go) 
 - golang
-- [Ollama](https://ollama.com/) (optional, local chat)
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) (local text) and [Ollama](https://ollama.com/) (vision)
 
 ## Iris compatibility
 
@@ -21,8 +21,10 @@ Colors, reply context and per-chat personal anonymization: `/q help` or
 
 ## Local chat by mention or reply
 
-Run Ollama on the bot host at `127.0.0.1:11434` (start `ollama serve` if it
-isn't running), then run `ollama pull qwen3:4b-instruct` once. No API key is needed.
+Text runs locally on **Gemma 4 E2B DECKARD HERETIC UNCENSORED Thinking**
+([DavidAU](https://huggingface.co/DavidAU/gemma-4-E2B-it-The-DECKARD-HERETIC-UNCENSORED-Thinking),
+[mradermacher Q4_K_M](https://huggingface.co/mradermacher/gemma-4-E2B-it-The-DECKARD-HERETIC-UNCENSORED-Thinking-GGUF/tree/00d8b86fe75afcbc3031f14eda4a8b75c13d285b)).
+No cloud model or API key is needed. Internet search **does** contact third parties.
 In a Telegram group, start a text message with the bot's actual username,
 for example `@your_bot привет`, or reply directly to a message from the bot.
 Commands such as `/q` still work on replies. The bot must receive group messages
@@ -31,20 +33,55 @@ Commands such as `/q` still work on replies. The bot must receive group messages
 Iris speaks informal Russian with a sharp tongue and a soft spot for Linux.
 Common insults trigger local one-liners even without an address. This is a word
 list, so it can miss slang and react to a quoted insult. Filters and commands
-take precedence. Unaddressed messages never invoke external tools. Qwen only
-sees the current prompt and, for vision, its attached image. No conversation
-history, sender details or quoted message are passed to Qwen. Existing group
+take precedence. Unaddressed messages never invoke external tools. The model
+sees the current prompt and, for vision, its attached image. Search summaries
+also use the returned snippets. No conversation history, sender details or
+replied-to message are passed to either model. Existing group
 moderation, quote cache and XMPP relay still apply.
 
-OpenIris requests two CPU threads, 2048 context tokens, up to 768 output tokens
-and no thinking. Text generation uses temperature 0.2. At the token limit it keeps complete sentences when possible
-and adds a notice. Long answers are split for Telegram. The timeout is three
-minutes per generation. Each Telegram user can have one pending or active request
+Text uses two CPU threads, 2048 context tokens per slot, up to 384 output tokens
+and temperature 0.1. Incomplete tool plans are never executed. Long answers
+are split for Telegram. Processing has a three-minute deadline after queueing.
+Each Telegram user can have one pending or active request
 across groups. Two generations can run concurrently; additional users receive
 a queue acknowledgement and their requests wait for a free worker. Python/OCR
-and search have separate worker pools. Set `OLLAMA_NUM_PARALLEL=2` on the server.
-The model stays warm for five minutes. Use `-дк ии` to disable chat or `+дк ии`
+and search have separate worker pools. The text model sleeps after five idle
+minutes; waking it up may take time. Use `-дк ии` to disable chat or `+дк ии`
 to enable it.
+
+### Text server (Alpine / OpenRC)
+
+Tested with `llama-server-1.1.0-r0`. Do not import this GGUF into Ollama
+0.17.7: it lacks Gemma 4 support. The GGUF's embedded template forces thinking
+on. [gemma.openrc](gemma.openrc) supplies a text-only template that omits the
+thinking token. The service binds only to `127.0.0.1:8082`. Check CPU numbering
+first and override `gemma_cpu=5,7` in `/etc/conf.d/gemma` as needed.
+
+```sh
+# From the repository root. Create the user and group only once.
+doas apk add llama-server curl util-linux
+doas addgroup -S irisgemma
+doas adduser -S -D -H -G irisgemma -h /var/lib/openiris-gemma -s /sbin/nologin irisgemma
+doas install -d -m 0750 -o root -g irisgemma /var/lib/openiris-gemma
+name=gemma-4-E2B-it-The-DECKARD-HERETIC-UNCENSORED-Thinking
+rev=00d8b86fe75afcbc3031f14eda4a8b75c13d285b
+file=$(mktemp) || exit 1
+trap 'rm -f "$file"' EXIT
+curl -fL "https://huggingface.co/mradermacher/$name-GGUF/resolve/$rev/$name.Q4_K_M.gguf" -o "$file" || exit 1
+echo "652dca981a9b2276432cf54abfbe40a4923ae0a1a2d3d1406c5c0341e37f7eff  $file" | sha256sum -c - || exit 1
+doas install -m 0640 -g irisgemma "$file" /var/lib/openiris-gemma/gemma.gguf
+doas install -m 0755 gemma.openrc /etc/init.d/gemma
+doas rc-service gemma start
+curl -fsS --retry-all-errors --retry 40 --retry-delay 3 http://127.0.0.1:8082/health
+```
+
+Before switching, test real questions, memory use and latency with vision on
+the target host. The GGUF alone is 3.43 GB. Keep the previous bot executable
+until startup and smoke tests pass; to roll back, restore it, restart OpenIris,
+stop `gemma` and remove that service from the default runlevel. Do not remove
+the previous Ollama model. After verification: `doas rc-update add gemma default`.
+
+### Vision server
 
 On Alpine with OpenRC, the optional `ollama.openrc` service runs Ollama as
 the `ollama` system user, binds to loopback, disables cloud features and pins
@@ -60,13 +97,24 @@ and `readelf -d /usr/lib/ollama/libggml-base.so` confirms that exact SONAME,
 restore the missing link with `doas ln -s libggml-base.so /usr/lib/ollama/libggml-base.so.0`
 and restart Ollama. This lets the runner load the optimized CPU backend.
 
-To test the local model without contacting Telegram, run
-`OPENIRIS_TEST_OLLAMA_PORT=11434 go test ./internal/openiris -run '^TestMentionChatLocalQwen$' -count=1 -v`.
+To test the text model, WASI and web results without contacting Telegram, run
+`OPENIRIS_TEST_GEMMA=1 go test ./internal/openiris -run '^TestMentionLive(Gemma|Parallel)$' -parallel 2 -timeout 22m -count=1 -v`.
 
 ### Chat tools
 
-Use the leading mention or reply to Iris. The bot chooses tools from the user's
-message only. Model output, images and search results cannot trigger another tool.
+Use the leading mention or reply to Iris. Gemma can answer directly, write a
+Python calculation (`Сколько будет 12345 × 6789?`) or request a web search
+(`Какая сейчас версия ядра Linux?`). Asking `Укажи источник` requests search.
+Only one validated action is allowed. No tools are dispatched from images,
+Python output, Telegram blockquotes or search results. The bot quotes the
+script it ran or the actual result titles and links below its answer.
+
+Automatic searches send up to six terms from the question to Mwmbl and Russian
+Wikipedia. Obvious sensitive patterns are blocked, but filtering is imperfect.
+Never include private information. Say `без интернета` or `без запуска` in
+an ordinary question for a text-only reply. Search uses snippets, not full pages;
+they may be irrelevant or stale. A link is not proof the claim is correct.
+If summarization fails, Iris can return the snippets themselves.
 
 - `@your_bot найди в интернете Linux` or `@your_bot поиск Linux`: sends the
   query (one line, up to 300 UTF-16 units) to Mwmbl and Russian Wikipedia in
@@ -74,7 +122,7 @@ message only. Model output, images and search results cannot trigger another too
   Never put confidential data in a search query.
 - Attach a photo, JPEG, PNG or WebP (5 MiB, 12 MP maximum) with the caption
   `@your_bot что здесь?`. Install the local vision model with `ollama pull qwen3-vl:2b`.
-  The service loads one model at a time, so switching models adds latency.
+  Ollama listens on `127.0.0.1:11434` and retains the image model for one minute.
   While processing, the bot shows the Telegram typing indicator. If Telegram
   drops a file lookup, the bot retries and can use another available photo size.
   For text, caption the image `@your_bot прочитай текст` to run local OCR

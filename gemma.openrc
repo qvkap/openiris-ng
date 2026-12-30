@@ -1,0 +1,35 @@
+#!/sbin/openrc-run
+
+description="OpenIris text inference (Gemma 4 E2B Deckard)"
+supervisor=supervise-daemon
+command=/usr/bin/taskset
+command_user=irisgemma
+directory=/var/lib/openiris-gemma
+command_args="-c ${gemma_cpu:-5,7} /usr/bin/llama-server
+    --model $directory/gemma.gguf --alias iris-gemma --offline --no-mmproj
+    --host 127.0.0.1 --port 8082 --no-webui --no-slots --log-disable
+    --threads 2 --threads-batch 2 --parallel 2 --ctx-size 4096 --no-kv-unified
+    --batch-size 256 --ubatch-size 128 --cache-ram 0 --sleep-idle-seconds 300
+    --jinja --reasoning off"
+pidfile=/run/gemma.pid
+supervise_daemon_args="--nicelevel 15"
+respawn_delay=5
+respawn_max=3
+respawn_period=60
+stopgroup=yes
+no_new_privs=yes
+umask=0077
+export OPENBLAS_NUM_THREADS=2
+export HOME=/var/lib/openiris-gemma
+# This GGUF hardcodes enable_thinking=true even when the server requests
+# otherwise. OpenIris sends only system and user text; omit the think token.
+export LLAMA_ARG_CHAT_TEMPLATE='{% for m in messages %}{{ "<|turn>" + m.role + "\n" + m.content + "<turn|>\n" }}{% endfor %}{% if add_generation_prompt %}{{ "<|turn>model\n" }}{% endif %}'
+
+depend() {
+    need net
+    before openiris
+}
+
+start_pre() {
+    test -s "$directory/gemma.gguf"
+}
