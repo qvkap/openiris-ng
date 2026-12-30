@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -22,6 +23,7 @@ import (
 
 type chatJob struct {
 	kind, text, fileID string
+	fallbackID         string
 }
 
 func chatAttachment(msg *telego.Message) bool {
@@ -58,9 +60,20 @@ func parseChatJob(msg *telego.Message, prompt string) chatJob {
 			return job
 		}
 		job.fileID, _, _ = extractTGFileMeta(msg)
+		// Telegram usually has several independently downloadable sizes. A
+		// medium preview is enough for vision; prefer full resolution for OCR.
+		for i := len(msg.Photo) - 2; i >= 0; i-- {
+			p := msg.Photo[i]
+			if p.FileID != "" && p.FileID != job.fileID && p.FileSize <= 5<<20 && max(p.Width, p.Height) >= 300 {
+				job.fallbackID = p.FileID
+				break
+			}
+		}
 		job.kind = "vision"
 		if chatOCRPrefix.MatchString(prompt) {
 			job.kind = "ocr"
+		} else if job.fallbackID != "" {
+			job.fileID, job.fallbackID = job.fallbackID, job.fileID
 		}
 		if prompt == "" {
 			job.text = "Что на картинке?"
@@ -87,6 +100,9 @@ func (c *mentionChat) runJob(ctx context.Context, bot *telego.Bot, job chatJob) 
 	case "python":
 		if job.fileID != "" {
 			data, err := c.download(ctx, bot, job.fileID, 16<<10)
+			if err != nil && !errors.Is(err, errTelegramFileSize) {
+				return "Telegram не отдал файл. Пришли его ещё раз.", nil
+			}
 			if err != nil || !utf8.Valid(data) {
 				return "Нужен файл .py в UTF-8 до 16 КиБ.", nil
 			}
@@ -98,8 +114,15 @@ func (c *mentionChat) runJob(ctx context.Context, bot *telego.Bot, job chatJob) 
 		return runChatPython(ctx, job.text), nil
 	case "vision", "ocr":
 		data, err := c.download(ctx, bot, job.fileID, 5<<20)
+		if err != nil && job.fallbackID != "" && ctx.Err() == nil {
+			data, err = c.download(ctx, bot, job.fallbackID, 5<<20)
+		}
+		if errors.Is(err, errTelegramFileSize) {
+			return "Картинка больше 5 МиБ. Пришли её как сжатое фото.", nil
+		}
 		if err != nil {
-			return "Не смогла скачать картинку. Пришли фото до 5 МиБ.", nil
+			log.Print("AI: image download failed after Telegram lookup")
+			return "Telegram не отдал картинку. Попробуй отправить её ещё раз как фото.", nil
 		}
 		side := 384
 		if job.kind == "ocr" {
@@ -112,16 +135,24 @@ func (c *mentionChat) runJob(ctx context.Context, bot *telego.Bot, job chatJob) 
 		if job.kind == "ocr" {
 			return readChatText(ctx, photo), nil
 		}
-		return c.infer(ctx, job.text, photo)
+		answer, err := c.infer(ctx, job.text, photo)
+		if err != nil && ctx.Err() == nil {
+			log.Print("AI: vision inference failed")
+			return "Картинку получила, но не смогла разобрать. Если нужен текст, пришли её с подписью «прочитай текст» ответом на моё сообщение.", nil
+		}
+		return answer, err
 	default:
 		return c.generate(ctx, job.text)
 	}
 }
 
 func (c *mentionChat) download(ctx context.Context, bot *telego.Bot, id string, limit int64) ([]byte, error) {
-	file, err := bot.GetFile(&telego.GetFileParams{FileID: id})
-	if err != nil || file == nil || file.FilePath == "" || file.FileSize > limit {
-		return nil, errors.New("invalid Telegram file")
+	file, err := lookupTelegramFile(ctx, bot, id)
+	if err != nil {
+		return nil, err
+	}
+	if file.FileSize > limit {
+		return nil, errTelegramFileSize
 	}
 	var r io.ReadCloser
 	if filepath.IsAbs(file.FilePath) {
@@ -131,9 +162,13 @@ func (c *mentionChat) download(ctx context.Context, bot *telego.Bot, id string, 
 			return nil, err
 		}
 		info, err := f.Stat()
-		if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+		if err != nil || !info.Mode().IsRegular() {
 			f.Close()
 			return nil, errors.New("invalid local file")
+		}
+		if info.Size() > limit {
+			f.Close()
+			return nil, errTelegramFileSize
 		}
 		r = f
 	} else {
@@ -155,8 +190,11 @@ func (c *mentionChat) download(ctx context.Context, bot *telego.Bot, id string, 
 	}
 	defer r.Close()
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil || int64(len(data)) > limit {
-		return nil, errors.New("file exceeds limit")
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errTelegramFileSize
 	}
 	return data, nil
 }

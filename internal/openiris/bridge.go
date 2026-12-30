@@ -2,6 +2,7 @@ package openiris
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"html"
 	"io"
@@ -62,7 +63,7 @@ func isBridgeThreadAllowed(hasThread bool, threadID int) bool {
 	return false
 }
 
-func bridgeForwardTGToXMPP(bot *telego.Bot, msg *telego.Message) {
+func bridgeForwardTGToXMPP(ctx context.Context, bot *telego.Bot, msg *telego.Message) {
 	if !appCfg.Bridge.Enabled || globalXMPPClient == nil || msg == nil || msg.From == nil || msg.From.IsBot {
 		return
 	}
@@ -118,7 +119,7 @@ func bridgeForwardTGToXMPP(bot *telego.Bot, msg *telego.Message) {
 
 	fileID, filename, contentType := extractTGFileMeta(msg)
 	if fileID != "" {
-		data, err := downloadTGFileBytes(bot, fileID)
+		data, err := downloadTGFileBytes(ctx, bot, fileID)
 		if err == nil && len(data) > 0 {
 			if url, err := globalXMPPClient.UploadFile(filename, contentType, data); err == nil && url != "" {
 				header := fmt.Sprintf("%s%s:", prefix, displayName)
@@ -133,7 +134,7 @@ func bridgeForwardTGToXMPP(bot *telego.Bot, msg *telego.Message) {
 				log.Printf("bridge: xmpp upload failed: %v", err)
 			}
 		} else if err != nil {
-			log.Printf("bridge: tg download failed: %v", err)
+			log.Print("bridge: tg download failed")
 		}
 		if fullBody != "" {
 			_ = globalXMPPClient.SendRoom(fmt.Sprintf("%s%s: [file: %s] %s", prefix, displayName, filename, fullBody))
@@ -214,8 +215,8 @@ func extractTGFileMeta(msg *telego.Message) (fileID, filename, contentType strin
 	return "", "", ""
 }
 
-func downloadTGFileBytes(bot *telego.Bot, fileID string) ([]byte, error) {
-	file, err := bot.GetFile(&telego.GetFileParams{FileID: fileID})
+func downloadTGFileBytes(ctx context.Context, bot *telego.Bot, fileID string) ([]byte, error) {
+	file, err := lookupTelegramFile(ctx, bot, fileID)
 	if err != nil {
 		return nil, err
 	}

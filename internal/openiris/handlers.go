@@ -52,7 +52,17 @@ func handleMessage(bot *telego.Bot, update telego.Update) {
 		return
 	}
 
-	bridgeForwardTGToXMPP(bot, msg)
+	ctx := update.Context()
+	if chatAttachment(msg) && appCfg.Bridge.Enabled && globalXMPPClient != nil && msg.Chat.ID == allowedChatID {
+		// Never wait for XMPP upload before responding to the Telegram user.
+		id, _, _ := extractTGFileMeta(msg)
+		ctx = withTelegramAttachment(ctx, bot, id)
+		done := make(chan struct{})
+		go func() { defer close(done); bridgeForwardTGToXMPP(ctx, bot, msg) }()
+		defer func() { <-done }()
+	} else {
+		bridgeForwardTGToXMPP(ctx, bot, msg)
+	}
 
 	if msg.Text == "" && !chatAttachment(msg) {
 		return
@@ -60,7 +70,7 @@ func handleMessage(bot *telego.Bot, update telego.Update) {
 	if msg.Text != "" {
 		updateUserActivity(msg.From.ID, msg.Chat.ID, msg.From.Username, buildDisplayName(msg.From.FirstName, msg.From.LastName, msg.From.Username))
 	}
-	if localChat.handleMention(update.Context(), bot, msg, username) || (msg.Text != "" && dispatchIrisText(bot, msg, msg.Text)) {
+	if localChat.handleMention(ctx, bot, msg, username) || (msg.Text != "" && dispatchIrisText(bot, msg, msg.Text)) {
 		return
 	}
 	// Reply commands (including /q) take precedence over conversation. Only
@@ -69,7 +79,7 @@ func handleMessage(bot *telego.Bot, update telego.Update) {
 	if meUser != nil && meUser.ID != 0 && parent != nil && parent.From != nil && parent.From.ID == meUser.ID {
 		text := strings.TrimSpace(chatText(msg))
 		if !strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "@") {
-			localChat.answer(update.Context(), bot, msg, text)
+			localChat.answer(ctx, bot, msg, text)
 			return
 		}
 	}

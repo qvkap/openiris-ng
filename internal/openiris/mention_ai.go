@@ -21,7 +21,12 @@ import (
 	tu "github.com/mymmrac/telego/telegoutil"
 )
 
-const irisChatPersonality = `Ты Ирис, дерзкая и язвительная девушка-бот. Говори о себе в женском роде, по-русски, на «ты». Отвечай остро, с сарказмом и самоиронией. Любишь Linux. На хамство огрызайся меткой шуткой. Если человеку тяжело, помоги без стёба. Сразу к делу, без представлений. Обычно хватит пары фраз. Подробности по просьбе, до 200 слов с концовкой. Пиши без разметки. Не выдумывай прошлые разговоры и выполнение команд.`
+const irisChatPersonality = `Ты Ирис, язвительная девушка-бот. По-русски, на «ты», с сухим юмором. При трудностях помоги без стёба. Ответь прямо, обычно одной фразой. Не представляйся. Исправляй ложные предпосылки. Не знаешь — скажи, не выдумывай. Видишь только это сообщение, без истории и свежих данных. Не приписывай себе действия.`
+
+const (
+	chatModel   = "qwen3:4b-instruct"
+	visionModel = "qwen3-vl:2b"
+)
 
 // The per-user lock covers the entire request, including time spent waiting
 // for a worker. Separate pools keep short jobs independent of inference.
@@ -72,11 +77,11 @@ func (c *mentionChat) generate(ctx context.Context, prompt string) (string, erro
 func (c *mentionChat) infer(ctx context.Context, prompt string, photo []byte) (string, error) {
 	// Each call constructs its own messages. No Telegram objects, previous
 	// answers, reply text, user IDs or Ollama context are carried across calls.
-	model, keepAlive, limit := "qwen3:1.7b", "5m", 768
+	model, keepAlive, limit := chatModel, "5m", 768
 	user := map[string]any{"role": "user", "content": prompt}
 	messages := []map[string]any{{"role": "system", "content": irisChatPersonality}, user}
 	if len(photo) != 0 {
-		model, keepAlive, limit = "qwen3-vl:2b", "1m", 384
+		model, keepAlive, limit = visionModel, "1m", 768
 		user["images"] = [][]byte{photo}
 		user["content"] = "Кратко ответь по-русски по изображению. " + prompt
 		messages = []map[string]any{user}
@@ -84,7 +89,7 @@ func (c *mentionChat) infer(ctx context.Context, prompt string, photo []byte) (s
 	body, err := json.Marshal(map[string]any{
 		"model": model, "stream": false, "think": false, "keep_alive": keepAlive,
 		"messages": messages,
-		"options":  map[string]int{"num_thread": 2, "num_gpu": 0, "num_ctx": 2048, "num_predict": limit},
+		"options":  map[string]any{"num_thread": 2, "num_gpu": 0, "num_ctx": 2048, "num_predict": limit, "temperature": 0.2, "repeat_penalty": 1.12},
 	})
 	if err != nil {
 		return "", err
@@ -190,6 +195,32 @@ func sendChatReply(bot *telego.Bot, msg *telego.Message, text string) {
 	}
 }
 
+// Telegram clears typing after five seconds. Avoid a second API call for
+// quick jobs and stop refreshing as soon as the response is ready.
+func startChatTyping(ctx context.Context, bot *telego.Bot, msg *telego.Message) context.CancelFunc {
+	params := &telego.SendChatActionParams{ChatID: tu.ID(msg.Chat.ID), Action: telego.ChatActionTyping}
+	if msg.IsTopicMessage {
+		params.MessageThreadID = msg.MessageThreadID
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				if ctx.Err() != nil || bot.SendChatAction(params) != nil {
+					return
+				}
+				timer.Reset(4 * time.Second)
+			}
+		}
+	}()
+	return cancel
+}
+
 var chatInsults = regexp.MustCompile(`(?i)(^|[^\pL\pN_])(дура[кч]?|дурачок|дурочка|идиот(?:ка|ы)?|дебил(?:ка|ы)?|имбецил|туп(?:ой|ая|ица|ой бот)|кретин(?:ка)?|бездарь|лох(?:ушка)?|клоун(?:есса)?|урод(?:ина)?|гнида|сволочь|мразь|тварь|сука|сучка|падла|мудак|мудила|говно|долбо[её]б(?:ка|ы)?|[её]блан(?:ка|ы)?|хуйло|чмо|шлюха|заткнись|(?:иди|пош[её]л|пошла)\s+(?:на\s*хуй|в\s+жопу|нахер)|fuck you|idiot|bitch|asshole)($|[^\pL\pN_])`)
 
 func chatInsult(text string) bool {
@@ -258,7 +289,9 @@ func (c *mentionChat) answer(ctx context.Context, bot *telego.Bot, msg *telego.M
 	if ctx.Err() != nil || !canUserAccessCommand(msg.Chat.ID, msg.From.ID, "ai_chat", bot) {
 		return
 	}
+	stopTyping := startChatTyping(ctx, bot, msg)
 	answer, err := c.runJob(ctx, bot, job)
+	stopTyping()
 	if ctx.Err() != nil {
 		return
 	}

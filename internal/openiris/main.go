@@ -22,7 +22,7 @@ func Run() {
 		log.Fatal("bot.token is required")
 	}
 	// Financial bearer codes and bridge content must not enter debug logs.
-	botOpts := []telego.BotOption{telego.WithDefaultLogger(false, true)}
+	botOpts := []telego.BotOption{telego.WithDefaultLogger(false, true), telego.WithAPICaller(newTelegramCaller())}
 	if strings.TrimSpace(appCfg.Bot.APIBase) != "" {
 		botOpts = append(botOpts, telego.WithAPIServer(strings.TrimRight(strings.TrimSpace(appCfg.Bot.APIBase), "/")))
 	}

@@ -22,7 +22,7 @@ Colors, reply context and per-chat personal anonymization: `/q help` or
 ## Local chat by mention or reply
 
 Run Ollama on the bot host at `127.0.0.1:11434` (start `ollama serve` if it
-isn't running), then run `ollama pull qwen3:1.7b` once. No API key is needed.
+isn't running), then run `ollama pull qwen3:4b-instruct` once. No API key is needed.
 In a Telegram group, start a text message with the bot's actual username,
 for example `@your_bot привет`, or reply directly to a message from the bot.
 Commands such as `/q` still work on replies. The bot must receive group messages
@@ -37,7 +37,7 @@ history, sender details or quoted message are passed to Qwen. Existing group
 moderation, quote cache and XMPP relay still apply.
 
 OpenIris requests two CPU threads, 2048 context tokens, up to 768 output tokens
-and no thinking. At the token limit it keeps complete sentences when possible
+and no thinking. Text generation uses temperature 0.2. At the token limit it keeps complete sentences when possible
 and adds a notice. Long answers are split for Telegram. The timeout is three
 minutes per generation. Each Telegram user can have one pending or active request
 across groups. Two generations can run concurrently; additional users receive
@@ -75,6 +75,8 @@ message only. Model output, images and search results cannot trigger another too
 - Attach a photo, JPEG, PNG or WebP (5 MiB, 12 MP maximum) with the caption
   `@your_bot что здесь?`. Install the local vision model with `ollama pull qwen3-vl:2b`.
   The service loads one model at a time, so switching models adds latency.
+  While processing, the bot shows the Telegram typing indicator. If Telegram
+  drops a file lookup, the bot retries and can use another available photo size.
   For text, caption the image `@your_bot прочитай текст` to run local OCR
   (`apk add tesseract-ocr tesseract-ocr-data-rus tesseract-ocr-data-eng`).
 - `@your_bot py print(6 * 7)` or attach a UTF-8 `.py` file (up to 16 KiB) with

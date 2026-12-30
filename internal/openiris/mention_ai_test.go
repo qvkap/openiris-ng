@@ -75,7 +75,7 @@ func TestMentionChatTelegramRoundTrip(t *testing.T) {
 			Messages  []map[string]string `json:"messages"`
 			Stream    *bool               `json:"stream"`
 			Think     *bool               `json:"think"`
-			Options   map[string]int      `json:"options"`
+			Options   map[string]float64  `json:"options"`
 			KeepAlive string              `json:"keep_alive"`
 		}
 		dec := json.NewDecoder(r.Body)
@@ -83,7 +83,7 @@ func TestMentionChatTelegramRoundTrip(t *testing.T) {
 		if err := dec.Decode(&body); err != nil {
 			t.Error(err)
 		}
-		if body.Model != "qwen3:1.7b" || body.Stream == nil || *body.Stream || body.Think == nil || *body.Think || body.KeepAlive != "5m" || !reflect.DeepEqual(body.Options, map[string]int{"num_thread": 2, "num_gpu": 0, "num_ctx": 2048, "num_predict": 768}) {
+		if body.Model != "qwen3:4b-instruct" || body.Stream == nil || *body.Stream || body.Think == nil || *body.Think || body.KeepAlive != "5m" || !reflect.DeepEqual(body.Options, map[string]float64{"num_thread": 2, "num_gpu": 0, "num_ctx": 2048, "num_predict": 768, "temperature": 0.2, "repeat_penalty": 1.12}) {
 			t.Errorf("unexpected inference settings: %+v", body)
 		}
 		if len(body.Messages) != 2 || index >= len(questions) || !reflect.DeepEqual(body.Messages[0], map[string]string{"role": "system", "content": irisChatPersonality}) || !reflect.DeepEqual(body.Messages[1], map[string]string{"role": "user", "content": questions[index]}) {
