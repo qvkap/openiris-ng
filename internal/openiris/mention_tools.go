@@ -59,11 +59,7 @@ func parseChatJob(msg *telego.Message, prompt string) chatJob {
 			return job
 		}
 	}
-	if noTools.MatchString(prompt) {
-		job.kind = "plain"
-		return job
-	}
-	if chatAttachment(msg) {
+	if chatAttachment(msg) && !noTools.MatchString(prompt) {
 		if len(msg.Photo) == 0 && strings.EqualFold(filepath.Ext(msg.Document.FileName), ".py") {
 			if chatPythonPrefix.MatchString(prompt) || strings.EqualFold(prompt, "запусти") || strings.EqualFold(prompt, "выполни") {
 				job.kind, job.fileID = "python", msg.Document.FileID
@@ -93,6 +89,15 @@ func parseChatJob(msg *telego.Message, prompt string) chatJob {
 		}
 		return job
 	}
+	return textChatJob(prompt)
+}
+
+func textChatJob(prompt string) chatJob {
+	job := chatJob{kind: "chat", text: prompt}
+	if noTools.MatchString(prompt) {
+		job.kind = "plain"
+		return job
+	}
 	if prefix := chatPythonPrefix.FindString(prompt); prefix != "" {
 		job.kind, job.text = "python", strings.TrimSpace(prompt[len(prefix):])
 		if strings.HasPrefix(job.text, "```") && strings.HasSuffix(job.text, "```") && len(job.text) >= 6 {
@@ -109,24 +114,30 @@ func (c *mentionChat) runJob(ctx context.Context, bot *telego.Bot, job chatJob) 
 	case "plain":
 		answer, err := c.generate(ctx, plainPrompt, job.text, nil)
 		return plainChat(answer), err
+	case "chat":
+		if playfulCue.MatchString(job.text) && !seriousCue.MatchString(job.text) {
+			answer, err := c.generate(ctx, banterPrompt, job.text, nil)
+			return plainChat(answer), err
+		}
+		return c.plan(ctx, job.text)
 	case "search":
 		hits, problem := c.lookup(ctx, job.text)
 		return c.searchResult(ctx, "", hits, problem), nil
 	case "python-help":
-		return plainChat("Чтобы выполнить файл .py, напиши в подписи: @имя_бота запусти."), nil
+		return chatNotice("Чтобы выполнить файл .py, напиши в подписи: @имя_бота запусти."), nil
 	case "python":
 		if job.fileID != "" {
 			data, err := c.download(ctx, bot, job.fileID, 16<<10)
 			if err != nil && !errors.Is(err, errTelegramFileSize) {
-				return plainChat("Telegram не отдал файл. Пришли его ещё раз."), nil
+				return chatNotice("Telegram не отдал файл. Пришли его ещё раз."), nil
 			}
 			if err != nil || !utf8.Valid(data) {
-				return plainChat("Нужен файл .py в UTF-8 до 16 КиБ."), nil
+				return chatNotice("Нужен файл .py в UTF-8 до 16 КиБ."), nil
 			}
 			job.text = string(data)
 		}
 		if job.text == "" {
-			return plainChat("Пример: py print(sum(range(10)))"), nil
+			return chatNotice("Пример: py print(sum(range(10)))"), nil
 		}
 		return c.pythonResult(ctx, job.text), nil
 	case "vision", "ocr":
@@ -135,11 +146,11 @@ func (c *mentionChat) runJob(ctx context.Context, bot *telego.Bot, job chatJob) 
 			data, err = c.download(ctx, bot, job.fallbackID, 5<<20)
 		}
 		if errors.Is(err, errTelegramFileSize) {
-			return plainChat("Картинка больше 5 МиБ. Пришли её как сжатое фото."), nil
+			return chatNotice("Картинка больше 5 МиБ. Пришли её как сжатое фото."), nil
 		}
 		if err != nil {
 			log.Print("AI: image download failed after Telegram lookup")
-			return plainChat("Telegram не отдал картинку. Попробуй отправить её ещё раз как фото."), nil
+			return chatNotice("Telegram не отдал картинку. Попробуй отправить её ещё раз как фото."), nil
 		}
 		side := 384
 		if job.kind == "ocr" {
@@ -147,24 +158,28 @@ func (c *mentionChat) runJob(ctx context.Context, bot *telego.Bot, job chatJob) 
 		}
 		photo, err := prepareChatPhoto(data, side)
 		if err != nil {
-			return plainChat("Нужна картинка JPEG, PNG или WebP до 12 мегапикселей."), nil
+			return chatNotice("Нужна картинка JPEG, PNG или WebP до 12 мегапикселей."), nil
 		}
 		if job.kind == "ocr" {
-			return plainChat(readChatText(ctx, photo)), nil
+			return ocrResult(ctx, photo), nil
 		}
 		answer, err := c.vision(ctx, job.text, photo)
 		if err != nil && ctx.Err() == nil {
 			log.Print("AI: vision inference failed")
-			return plainChat("Картинку получила, но не смогла разобрать. Если нужен текст, пришли её с подписью «прочитай текст» ответом на моё сообщение."), nil
+			return chatNotice("Картинку получила, но не смогла разобрать. Если нужен текст, пришли её с подписью «@имя_бота прочитай текст»."), nil
 		}
 		return plainChat(answer), err
 	default:
-		return c.plan(ctx, job.text)
+		return chatResult{}, errors.New("unknown chat job")
 	}
 }
 
 func (c *mentionChat) pythonResult(ctx context.Context, script string) chatResult {
-	return chatResult{text: c.python(ctx, script), quote: script}
+	if containsCredential(script) {
+		return chatNotice(privateChatNotice)
+	}
+	result := c.python(ctx, script)
+	return chatResult{text: result, quote: script, notice: strings.HasPrefix(result, "Python: выполнение остановлено")}
 }
 
 func (c *mentionChat) download(ctx context.Context, bot *telego.Bot, id string, limit int64) ([]byte, error) {
@@ -286,14 +301,18 @@ func chatProcess(ctx context.Context, timeout time.Duration, input []byte, args 
 }
 
 func readChatText(ctx context.Context, image []byte) string {
+	return ocrResult(ctx, image).text
+}
+
+func ocrResult(ctx context.Context, image []byte) chatResult {
 	text, err := chatProcess(ctx, 8*time.Second, image, "/usr/bin/tesseract", "stdin", "stdout", "-l", "rus+eng")
 	if err != nil {
-		return "Сейчас не могу распознать текст."
+		return chatNotice("Сейчас не могу распознать текст.")
 	}
 	if text == "" {
-		return "Не разобрала текст. Попробуй прислать крупнее."
+		return chatNotice("Не разобрала текст. Попробуй прислать крупнее.")
 	}
-	return text
+	return plainChat(text)
 }
 
 func runChatPython(ctx context.Context, script string) string {

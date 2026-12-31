@@ -38,8 +38,14 @@ var (
 	}
 )
 
+func bridgeSettings() bridgeConfig {
+	appCfgMu.RLock()
+	defer appCfgMu.RUnlock()
+	return appCfg.Bridge
+}
+
 func isBridgeThreadAllowed(hasThread bool, threadID int) bool {
-	spec := strings.TrimSpace(appCfg.Bridge.AllowedThreads)
+	spec := strings.TrimSpace(bridgeSettings().AllowedThreads)
 	if spec == "" {
 		return true
 	}
@@ -64,11 +70,16 @@ func isBridgeThreadAllowed(hasThread bool, threadID int) bool {
 }
 
 func bridgeForwardTGToXMPP(ctx context.Context, bot *telego.Bot, msg *telego.Message) {
-	if !appCfg.Bridge.Enabled || globalXMPPClient == nil || msg == nil || msg.From == nil || msg.From.IsBot {
+	if !bridgeSettings().Enabled || globalXMPPClient == nil || msg == nil || msg.From == nil || msg.From.IsBot {
 		return
 	}
-	if msg.Chat.ID != allowedChatID {
+	if !configuredGroup(msg.Chat) || telegramSensitive(msg) || secretRequest.MatchString(chatText(msg)) {
 		return
+	}
+	if meUser != nil {
+		if _, addressed := mentionPrompt(chatText(msg), meUser.Username); addressed {
+			return
+		}
 	}
 
 	hasThread := msg.IsTopicMessage && msg.MessageThreadID != 0
@@ -100,7 +111,7 @@ func bridgeForwardTGToXMPP(ctx context.Context, bot *telego.Bot, msg *telego.Mes
 	}
 
 	replyPrefix := ""
-	if msg.ReplyToMessage != nil && msg.ReplyToMessage.From != nil && msg.ReplyToMessage.ForumTopicCreated == nil {
+	if msg.ReplyToMessage != nil && msg.ReplyToMessage.From != nil && !msg.ReplyToMessage.From.IsBot && msg.ReplyToMessage.ForumTopicCreated == nil {
 		rName := buildDisplayName(msg.ReplyToMessage.From.FirstName, msg.ReplyToMessage.From.LastName, msg.ReplyToMessage.From.Username)
 		rText := strings.TrimSpace(msg.ReplyToMessage.Text)
 		if rText == "" {
@@ -116,22 +127,30 @@ func bridgeForwardTGToXMPP(ctx context.Context, bot *telego.Bot, msg *telego.Mes
 	}
 
 	fullBody := replyPrefix + body
+	if containsCredential(displayName, prefix, fullBody) {
+		return
+	}
 
 	fileID, filename, contentType := extractTGFileMeta(msg)
 	if fileID != "" {
 		data, err := downloadTGFileBytes(ctx, bot, fileID)
 		if err == nil && len(data) > 0 {
+			if sensitiveFile(data) {
+				return
+			}
 			if url, err := globalXMPPClient.UploadFile(filename, contentType, data); err == nil && url != "" {
+				if containsCredential(url) {
+					return
+				}
 				header := fmt.Sprintf("%s%s:", prefix, displayName)
 				if fullBody != "" {
 					header = fmt.Sprintf("%s%s: %s", prefix, displayName, fullBody)
 				}
 				_ = globalXMPPClient.SendRoom(header)
 				_ = globalXMPPClient.SendRoomOOB(url)
-				log.Printf("bridge: tg->xmpp file %s (%d bytes)", filename, len(data))
 				return
 			} else if err != nil {
-				log.Printf("bridge: xmpp upload failed: %v", err)
+				log.Print("bridge: xmpp upload failed")
 			}
 		} else if err != nil {
 			log.Print("bridge: tg download failed")
@@ -223,12 +242,8 @@ func downloadTGFileBytes(ctx context.Context, bot *telego.Bot, fileID string) ([
 	if strings.HasPrefix(file.FilePath, "/") {
 		return os.ReadFile(file.FilePath)
 	}
-	apiBase := strings.TrimRight(strings.TrimSpace(appCfg.Bot.APIBase), "/")
-	if apiBase == "" {
-		apiBase = "https://api.telegram.org"
-	}
-	dlURL := fmt.Sprintf("%s/file/bot%s/%s", apiBase, botToken, file.FilePath)
-	client := &http.Client{Timeout: 60 * time.Second}
+	dlURL := bot.FileDownloadURL(file.FilePath)
+	client := &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Get(dlURL)
 	if err != nil {
 		return nil, err
@@ -241,7 +256,7 @@ func downloadTGFileBytes(ctx context.Context, bot *telego.Bot, fileID string) ([
 }
 
 func bridgeForwardXMPPToTG(msg xmppIncoming) {
-	if !appCfg.Bridge.Enabled || globalTGBot == nil || allowedChatID == 0 {
+	if !bridgeSettings().Enabled || globalTGBot == nil || configuredChatID() == 0 || msg.Encrypted || containsCredential(msg.Body, msg.Nick, msg.OOBURL) || secretRequest.MatchString(msg.Body) {
 		return
 	}
 
@@ -276,7 +291,7 @@ func bridgeForwardXMPPToTG(msg xmppIncoming) {
 	}
 	formatted := fmt.Sprintf("<b>%s</b>: %s", html.EscapeString(msg.Nick), html.EscapeString(text))
 	_, err := globalTGBot.SendMessage(&telego.SendMessageParams{
-		ChatID:    telego.ChatID{ID: allowedChatID},
+		ChatID:    telego.ChatID{ID: configuredChatID()},
 		Text:      formatted,
 		ParseMode: telego.ModeHTML,
 		LinkPreviewOptions: &telego.LinkPreviewOptions{
@@ -284,12 +299,12 @@ func bridgeForwardXMPPToTG(msg xmppIncoming) {
 		},
 	})
 	if err != nil {
-		log.Printf("bridge: xmpp->tg send failed: %v", err)
+		log.Print("bridge: xmpp->tg send failed")
 	}
 }
 
 func bridgeSendURLFileToTG(nick, captionBody, fileURL string) bool {
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Get(fileURL)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if resp != nil {
@@ -304,6 +319,9 @@ func bridgeSendURLFileToTG(nick, captionBody, fileURL string) bool {
 		return false
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 50*1024*1024))
+	if sensitiveFile(data) {
+		return true
+	} // Do not fall back to posting its URL.
 	if err != nil || len(data) == 0 {
 		return false
 	}
@@ -326,13 +344,13 @@ func bridgeSendURLFileToTG(nick, captionBody, fileURL string) bool {
 	}
 
 	_, err = globalTGBot.SendDocument(&telego.SendDocumentParams{
-		ChatID:    telego.ChatID{ID: allowedChatID},
+		ChatID:    telego.ChatID{ID: configuredChatID()},
 		Document:  telego.InputFile{File: namedReader{Reader: bytes.NewReader(data), name: name}},
 		Caption:   caption,
 		ParseMode: telego.ModeHTML,
 	})
 	if err != nil {
-		log.Printf("bridge: xmpp->tg sendDocument failed: %v", err)
+		log.Print("bridge: xmpp->tg sendDocument failed")
 		return false
 	}
 	return true

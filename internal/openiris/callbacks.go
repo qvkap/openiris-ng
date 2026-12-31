@@ -17,7 +17,11 @@ func handleCallbacks(bot *telego.Bot, update telego.Update) {
 		return
 	}
 	msg, ok := call.Message.(*telego.Message)
-	if !ok {
+	if !ok || msg == nil {
+		return
+	}
+	privatePanel := msg.Chat.Type == telego.ChatTypePrivate && msg.Chat.ID == call.From.ID && strings.HasPrefix(call.Data, "p_")
+	if !privatePanel && !configuredGroup(msg.Chat) {
 		return
 	}
 
@@ -69,6 +73,9 @@ func handleCallbacks(bot *telego.Bot, update telego.Update) {
 
 func handlePanelCallbacks(bot *telego.Bot, call *telego.CallbackQuery, msg *telego.Message, parts []string) {
 	act, chatID, ok := parsePanelCallback(parts)
+	if ok && act != "close" && (chatID == 0 || chatID != configuredChatID()) {
+		return
+	}
 	if !ok {
 		answerPanelCallbackError(bot, call, "Некорректная команда.")
 		return

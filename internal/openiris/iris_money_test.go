@@ -567,6 +567,51 @@ func TestIrisEconomyCommandRoundTrip(t *testing.T) {
 	irisAssertMoney(t, database, -100123, 20, 35, 95)
 }
 
+func TestIrisConcurrentFarmTopics(t *testing.T) {
+	database := irisUseTestDB(t)
+	irisUseTestConfig(t, nil)
+	irisSeedMoney(t, database, -100123, 10, 0, 0)
+	type message struct {
+		Thread int    `json:"message_thread_id"`
+		Text   string `json:"text"`
+	}
+	sent := make(chan message, 4)
+	bot := irisTestBot(t, func(w http.ResponseWriter, r *http.Request) {
+		var out message
+		if err := json.NewDecoder(r.Body).Decode(&out); err != nil {
+			t.Error(err)
+		}
+		sent <- out
+		fmt.Fprint(w, `{"ok":true,"result":{"message_id":2}}`)
+	})
+	for i, tc := range []struct {
+		cmd   string
+		topic int
+		want  string
+	}{{"ферма", 9, "Итого заработано"}, {"фарма", 14, "отдыхает"}, {"ферама", 0, "отдыхает"}, {"ферма", 17, "отключена"}} {
+		if i == 3 {
+			appCfgMu.Lock()
+			appCfg.CommandSettings["farm"] = commandSettingConfig{Enabled: false}
+			appCfgMu.Unlock()
+		}
+		m := &telego.Message{Chat: telego.Chat{ID: -100123}, From: &telego.User{ID: 10}, MessageThreadID: tc.topic, IsTopicMessage: tc.topic != 0}
+		if tc.topic == 0 {
+			m.MessageThreadID = 44
+		}
+		if !dispatchIrisText(bot, m, tc.cmd) {
+			t.Fatal(tc.cmd)
+		}
+		select {
+		case out := <-sent:
+			if out.Thread != tc.topic || !strings.Contains(out.Text, tc.want) {
+				t.Fatal(out)
+			}
+		default:
+			t.Fatal("missing reply")
+		}
+	}
+}
+
 func TestIrisConcurrentFarmHarvest(t *testing.T) {
 	database := irisUseTestDB(t)
 	database.SetMaxOpenConns(8)

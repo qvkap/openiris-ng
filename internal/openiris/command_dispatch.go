@@ -43,6 +43,63 @@ func isModerationCommandKey(commandKey string) bool {
 	}
 }
 
+func isPunishment(cmd string) bool {
+	switch cmd {
+	case "бан", "мут", "кик", "варн":
+		return true
+	}
+	return false
+}
+
+func punishmentTarget(msg *telego.Message, text string) bool {
+	parts, _ := parseModerationInput(text)
+	if len(parts) == 0 {
+		return false
+	}
+	if parent := msg.ReplyToMessage; parent != nil {
+		if parent.From == nil || parent.SenderChat != nil || parent.From.IsBot || (meUser != nil && parent.From.ID == meUser.ID) {
+			return false
+		}
+		// A free-form reason belongs on the next line. Never infer intent
+		// from a conversational sentence just because it quotes a person.
+		if len(parts) == 1 {
+			return true
+		}
+		d, rest := consumeIrisDuration(strings.Join(parts[1:], " "))
+		return d > 0 && rest == ""
+	}
+	if len(parts) < 2 {
+		return false
+	}
+	_, rest := consumeIrisDuration(strings.Join(parts[1:], " "))
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return false
+	}
+	target := fields[0]
+	if !reDigits.MatchString(target) && !strings.HasPrefix(target, "@") && telegramUserReference(target) == target && resolveUser(msg.Chat.ID, target) <= 0 {
+		return false
+	}
+	id, name, _, _, ok := parseTargetReference(msg.Chat.ID, msg, parts)
+	return ok && (id > 0 || name != "")
+}
+
+func chatCommand(text, username string) bool {
+	if strings.HasPrefix(text, "/") || strings.HasPrefix(text, "@") {
+		return true
+	}
+	normalized := normalizeIrisCommand(text, username)
+	cmd := firstField(normalized)
+	return cmd == "привязать" || irisExtensionKey(normalized) != "" || identifyCommandKey(strings.ToLower(normalized), cmd) != ""
+}
+
+func configuredRP(cmd string) (string, bool) {
+	appCfgMu.RLock()
+	defer appCfgMu.RUnlock()
+	action, ok := rpCommands[cmd]
+	return action, ok
+}
+
 func identifyCommandKey(textLow string, cmd string) string {
 	resolvers := []func(string, string) string{
 		identifyProfileCommandKey,
@@ -55,7 +112,7 @@ func identifyCommandKey(textLow string, cmd string) string {
 			return commandKey
 		}
 	}
-	if _, ok := rpCommands[cmd]; ok {
+	if _, ok := configuredRP(cmd); ok {
 		return "rp_builtin"
 	}
 	if isClanCommandText(textLow) {

@@ -101,7 +101,7 @@ func TestMentionPythonAction(t *testing.T) {
 }
 
 func TestMentionSearchAction(t *testing.T) {
-	for _, answer := range []string{"Это ядро ОС.", `{"action":"python","value":"print(7)"}`, "версия 99.123", ""} {
+	for _, answer := range []string{"Это ядро ОС.", `{"action":"python","value":"print(7)"}`, "версия 99.123", "", "Не нашла подтверждения в выдаче"} {
 		var calls, external atomic.Int32
 		c := newMentionChat("http://mock.invalid")
 		c.python = func(context.Context, string) string { t.Fatal("unexpected Python"); return "" }
@@ -133,9 +133,54 @@ func TestMentionSearchAction(t *testing.T) {
 			return w.Result(), nil
 		})
 		out, err := c.plan(t.Context(), "Что такое Linux?")
-		if err != nil || calls.Load() != 2 || external.Load() != 2 || len(c.web) != 0 || out.quote != "Источники:\n1. Linux\nhttps://kernel.org/" || strings.Contains(out.text, "99.123") || strings.Contains(out.text, "action") || out.text == "" {
+		wantQuote := "Источники:\n1. Linux\nhttps://kernel.org/"
+		if answer == "версия 99.123" || strings.HasPrefix(answer, "Не нашла") {
+			wantQuote = ""
+			if out.text != "Не нашла подтверждения в выдаче." {
+				t.Fatal(out)
+			}
+		}
+		if err != nil || calls.Load() != 2 || external.Load() != 2 || len(c.web) != 0 || out.quote != wantQuote || strings.Contains(out.text, "99.123") || strings.Contains(out.text, "action") || out.text == "" {
 			t.Fatal(out, err)
 		}
+	}
+}
+
+func TestMentionSearchNoGambling(t *testing.T) {
+	c := newMentionChat("http://model.invalid")
+	c.client.Transport = chatSearchTransport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		switch r.URL.Host {
+		case "model.invalid":
+			data, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(data), "LLVM") || strings.Contains(string(data), "BAD") {
+				t.Error("wrong evidence")
+			}
+			mockCompletion(w, "Не нашла подтверждения в выдаче", "stop")
+		case "ru.wikipedia.org":
+			fmt.Fprint(w, `{"query":{"pages":[{"pageid":234594,"title":"LLVM","extract":"Инфраструктура компиляторов"}]}}`)
+		case "api.mwmbl.org":
+			fmt.Fprint(w, `[
+		{"title":[{"value":"Скачать Мостбет на андроид, последняя версия LLVM BAD"}],"url":"https://appku.ru/mostbet/"},
+		{"title":[{"value":"Скачать 1хбет зеркало сайта: последняя версия приложения 1xbet BAD"}],"url":"http://smajliky.ru/"},
+		{"title":[{"value":"LLVM BAD"}],"url":"https://example.invalid/1X-bet"},
+		{"title":[{"value":"LLVM BAD"}],"extract":[{"value":"К а з и н о"}],"url":"https://example.invalid/"},
+		{"title":[{"value":"Последняя версия приложения BAD"}],"url":"https://example.invalid/LLVM"},
+		{"title":[{"value":"LLVM releases"}],"url":"https://llvm.org/"}]`)
+		default:
+			t.Error("followed link")
+		}
+		return w.Result(), nil
+	})
+	hits, problem := c.lookup(t.Context(), "последняя версия LLVM")
+	if problem != "" || len(hits) != 2 || hits[0].title != "LLVM" || hits[1].link != "https://llvm.org/" {
+		t.Fatal(hits, problem)
+	}
+	if out := c.searchResult(t.Context(), "Какая версия LLVM?", hits, problem); out.quote != "" || out.text != "Не нашла подтверждения в выдаче." {
+		t.Fatal(out)
+	}
+	if !relevantHit("Vulkan", chatSearchHit{title: "Vulkan API"}) {
+		t.Fatal("graphics API blocked")
 	}
 }
 
@@ -187,7 +232,8 @@ func TestMentionLiveGemma(t *testing.T) {
 			kind = "python"
 		}
 		t.Logf("%s (%s, %v): %s\n%s", tc.q, kind, time.Since(start), out.text, out.quote)
-		if err != nil || out.text == "" || kind != tc.kind || !strings.Contains(strings.ToLower(out.text), tc.want) || time.Since(start) >= 3*time.Minute {
+		abstained := tc.kind == "web" && tc.want == "" && out.text == "Не нашла подтверждения в выдаче." && out.quote == ""
+		if err != nil || out.text == "" || (kind != tc.kind && !abstained) || !strings.Contains(strings.ToLower(out.text), tc.want) || time.Since(start) >= 3*time.Minute {
 			t.Errorf("%s: unexpected response, error %v", tc.q, err)
 		}
 	}

@@ -9,10 +9,10 @@ import (
 	"strings"
 )
 
-const planPrompt = irisChatPersonality + ` Любишь Linux. Выбери ровно одно действие в JSON: action и value.
+const planPrompt = irisChatPersonality + ` Выбери ровно одно действие в JSON: action и value.
 python — для точного расчёта, арифметики, факториала. value — только код Python 3 с print, без Markdown. Примеры: 7 × 13 → {"action":"python","value":"print(7*13)"}; 8! → {"action":"python","value":"import math; print(math.factorial(8))"}.
 search — свежие данные, текущие версии, любой запрос источников. value — только 1–6 ключевых слов из вопроса, без перевода, личных данных и ссылок. Примеры: «Какая сейчас версия Linux?» → {"action":"search","value":"версия Linux"}; «Что такое Unix? Укажи источник» → {"action":"search","value":"Unix"}.
-answer — для беседы, известных фактов, объяснений, личных вопросов и запрета инструментов. value — сам короткий ответ по-русски. Не выдумывай результаты и ссылки.`
+answer — для беседы, мемов, подколов, известных фактов, объяснений и запрета инструментов. value — сам ответ по-русски. На подкол ответь одной меткой репликой. Для разбора задачи дай достаточно деталей, не выдумывай результаты и ссылки.`
 
 func planFormat(actions ...string) any {
 	return map[string]any{"type": "json_schema", "schema": map[string]any{
@@ -114,7 +114,7 @@ func (c *mentionChat) plan(ctx context.Context, prompt string) (chatResult, erro
 	pool := c.local
 	if action == "search" {
 		if !safeAutoQuery(prompt, value) {
-			return plainChat("Для поиска напиши «найди» и короткий запрос без личных данных."), nil
+			return chatNotice("Для поиска напиши «найди» и короткий запрос без личных данных."), nil
 		}
 		pool = c.web
 	}

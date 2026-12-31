@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mymmrac/telego"
 )
@@ -15,6 +16,7 @@ func checkChatDelivery(t *testing.T, result chatResult, wantQuote string) {
 	t.Helper()
 	var body, quote strings.Builder
 	var mu sync.Mutex
+	var count int
 	bot := fileTestBot(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -47,11 +49,18 @@ func checkChatDelivery(t *testing.T, result chatResult, wantQuote string) {
 			}
 			quote.WriteString(p.Text)
 		}
-		fmt.Fprint(w, `{"ok":true,"result":{"message_id":25}}`)
+		count++
+		fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, count+24)
 	})
-	result.send(bot, &telego.Message{MessageID: 24, IsTopicMessage: true, MessageThreadID: 9, Chat: telego.Chat{ID: -10}})
+	var replies chatReplies
+	result.send(bot, &telego.Message{MessageID: 24, IsTopicMessage: true, MessageThreadID: 9, Chat: telego.Chat{ID: -10}}, &replies)
 	mu.Lock()
 	defer mu.Unlock()
+	for i := range count {
+		if e := replies.entries[i]; e.id != 25+i || e.chat != -10 || e.topic != 9 {
+			t.Fatal("untracked message part")
+		}
+	}
 	if body.String() != result.text || quote.String() != wantQuote {
 		t.Error("reply or quoted material changed in transit")
 	}
@@ -60,10 +69,36 @@ func checkChatDelivery(t *testing.T, result chatResult, wantQuote string) {
 func TestMentionReplyQuote(t *testing.T) {
 	for _, result := range []chatResult{
 		plainChat("<blockquote>не цитата</blockquote>"),
-		{"Ответ 💡", "if True:\n    print('😀 <&>')"},
-		{"Python: ошибка", strings.Repeat("    print('a')\n", 600)},
-		{strings.Repeat("🧩", 3000), "print('" + strings.Repeat("✅😀", 3000) + "')"},
+		{text: "Ответ 💡", quote: "if True:\n    print('😀 <&>')"},
+		{text: "Python: ошибка", quote: strings.Repeat("    print('a')\n", 600)},
+		{text: strings.Repeat("🧩", 3000), quote: "print('" + strings.Repeat("✅😀", 3000) + "')"},
 	} {
 		checkChatDelivery(t, result, result.quote)
+	}
+}
+
+func TestMentionReplyLifetime(t *testing.T) {
+	old := meUser
+	defer func() { meUser = old }()
+	meUser = &telego.User{ID: 99, IsBot: true}
+	var r chatReplies
+	m := &telego.Message{Chat: telego.Chat{ID: -1}, ReplyToMessage: &telego.Message{From: meUser, MessageID: 1}}
+	now := time.Now()
+	chatNotice("queue").send(irisAutomationBot(t, &irisAutomationAPI{}), m, &r)
+	plainChat("answer").send(irisAutomationBot(t, &irisAutomationAPI{Fail: "sendMessage"}), m, &r)
+	if r.next != 0 {
+		t.Fatal("tracked notice or failed send")
+	}
+	r.remember(m, 1, now)
+	if !r.matches(m, now) || r.matches(m, now.Add(24*time.Hour)) {
+		t.Fatal("wrong expiry")
+	}
+	var wg sync.WaitGroup
+	for i := range len(r.entries) {
+		wg.Go(func() { r.remember(m, i+2, now); r.matches(m, now) })
+	}
+	wg.Wait()
+	if r.matches(m, now) {
+		t.Fatal("not evicted")
 	}
 }

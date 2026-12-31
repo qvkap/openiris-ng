@@ -12,14 +12,14 @@ import (
 
 func handleMessage(bot *telego.Bot, update telego.Update) {
 	msg := update.Message
-	if msg == nil || msg.From == nil {
+	if msg == nil || msg.From == nil || msg.From.IsBot {
 		return
 	}
 	if msg.Chat.Type == telego.ChatTypePrivate {
 		handleIrisPrivateEconomy(bot, msg)
 		return
 	}
-	if msg.Chat.Type != telego.ChatTypeGroup && msg.Chat.Type != telego.ChatTypeSupergroup {
+	if !configuredGroup(msg.Chat) {
 		return
 	}
 	if err := indexIrisMessage(msg, time.Now()); err != nil {
@@ -33,67 +33,48 @@ func handleMessage(bot *telego.Bot, update telego.Update) {
 		quoteRecent.forget(msg.Chat.ID, msg.MessageID, time.Now())
 		return
 	}
-	rememberQuoteMessage(msg, time.Now())
-	// Do not relay accidentally posted bearer codes into the XMPP bridge.
+	sensitive := telegramSensitive(msg)
+	if !sensitive {
+		rememberQuoteMessage(msg, time.Now())
+	}
 	username := ""
 	if meUser != nil {
 		username = meUser.Username
 	}
-	if irisExtensionKey(normalizeIrisCommand(msg.Text, username)) == "checks" {
-		dispatchIrisText(bot, msg, msg.Text)
-		return
-	}
-
-	if handlePendingAdminPanelAction(bot, msg) {
-		return
-	}
-
-	if handleBridgeUtilityCommand(bot, msg) {
-		return
-	}
-
-	ctx := update.Context()
-	if chatAttachment(msg) && appCfg.Bridge.Enabled && globalXMPPClient != nil && msg.Chat.ID == allowedChatID {
-		// Never wait for XMPP upload before responding to the Telegram user.
-		id, _, _ := extractTGFileMeta(msg)
-		ctx = withTelegramAttachment(ctx, bot, id)
-		done := make(chan struct{})
-		go func() { defer close(done); bridgeForwardTGToXMPP(ctx, bot, msg) }()
-		defer func() { <-done }()
-	} else {
-		bridgeForwardTGToXMPP(ctx, bot, msg)
-	}
-
-	if msg.Text == "" && !chatAttachment(msg) {
-		return
-	}
 	if msg.Text != "" {
 		updateUserActivity(msg.From.ID, msg.Chat.ID, msg.From.Username, buildDisplayName(msg.From.FirstName, msg.From.LastName, msg.From.Username))
 	}
-	if localChat.handleMention(ctx, bot, msg, username) || (msg.Text != "" && dispatchIrisText(bot, msg, msg.Text)) {
+	ctx := update.Context()
+	// A leading @ is never authorization to execute a command, even in a reply.
+	if localChat.handleMention(ctx, bot, msg, username) {
 		return
 	}
-	// Reply commands (including /q) take precedence over conversation. Only
-	// use the original author's ID for routing; never include the reply text.
-	parent := msg.ReplyToMessage
-	if meUser != nil && meUser.ID != 0 && parent != nil && parent.From != nil && parent.From.ID == meUser.ID {
-		text := strings.TrimSpace(chatText(msg))
-		if !strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "@") {
-			localChat.answer(ctx, bot, msg, text)
-			return
+	if sensitive {
+		// Do not let a command echo a credential (for example as a reason
+		// or a quote). Keep the dedicated link/check handlers available.
+		text := normalizeIrisCommand(msg.Text, username)
+		if irisExtensionKey(text) == "checks" || firstField(text) == "привязать" {
+			dispatchIrisText(bot, msg, msg.Text)
+		} else if localChat.replies.matches(msg, time.Now()) {
+			localChat.answer(ctx, bot, msg, strings.TrimSpace(chatText(msg)))
 		}
+		return
 	}
-	// Unaddressed messages may only trigger a local one-liner, never a tool.
-	if chatInsult(msg.Text) && canUserAccessCommand(msg.Chat.ID, msg.From.ID, "ai_chat", bot) {
-		localChat.retort(bot, msg)
+	if msg.Text != "" && (handlePendingAdminPanelAction(bot, msg) || handleBridgeUtilityCommand(bot, msg) || dispatchIrisText(bot, msg, msg.Text)) {
+		return
 	}
+	if localChat.replies.matches(msg, time.Now()) {
+		localChat.answer(ctx, bot, msg, strings.TrimSpace(chatText(msg)))
+		return
+	}
+	bridgeForwardTGToXMPP(ctx, bot, msg)
 }
 
 // Edits are checked for filter violations but never replay commands, accrue
 // activity, or create another bridge message.
 func handleIrisEditedMessage(bot *telego.Bot, update telego.Update) {
 	msg := update.EditedMessage
-	if msg == nil || msg.From == nil || (msg.Chat.Type != telego.ChatTypeGroup && msg.Chat.Type != telego.ChatTypeSupergroup) {
+	if msg == nil || msg.From == nil || !configuredGroup(msg.Chat) {
 		return
 	}
 	if err := indexIrisMessage(msg, time.Now()); err != nil {
@@ -104,6 +85,10 @@ func handleIrisEditedMessage(bot *telego.Bot, update telego.Update) {
 		return
 	}
 	if processIrisMessageFilters(bot, msg) {
+		quoteRecent.forget(msg.Chat.ID, msg.MessageID, time.Now())
+		return
+	}
+	if telegramSensitive(msg) {
 		quoteRecent.forget(msg.Chat.ID, msg.MessageID, time.Now())
 		return
 	}
@@ -131,6 +116,18 @@ func dispatchIrisText(bot *telego.Bot, msg *telego.Message, input string) bool {
 	if handleIrisExtension(bot, msg, text) {
 		return true
 	}
+	if isPunishment(cmd) {
+		// Telegram can attach the topic creation service message as a
+		// parent even when no person was selected as a reply target.
+		if parent := msg.ReplyToMessage; parent != nil && parent.ForumTopicCreated != nil {
+			copy := *msg
+			copy.ReplyToMessage = nil
+			msg = &copy
+		}
+		if !punishmentTarget(msg, text) {
+			return true
+		}
+	}
 
 	if handleBuiltinRPCommand(bot, msg, cmd) {
 		return true
@@ -144,7 +141,7 @@ func dispatchIrisText(bot *telego.Bot, msg *telego.Message, input string) bool {
 }
 
 func handleBuiltinRPCommand(bot *telego.Bot, msg *telego.Message, cmd string) bool {
-	rpAction, ok := rpCommands[cmd]
+	rpAction, ok := configuredRP(cmd)
 	if !ok || msg.ReplyToMessage == nil || msg.ReplyToMessage.From == nil {
 		return false
 	}

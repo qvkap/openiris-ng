@@ -2,6 +2,7 @@ package openiris
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -43,11 +44,13 @@ type xmppMember struct {
 }
 
 type xmppIncoming struct {
-	Room    string
-	Nick    string
-	BareJID string
-	Body    string
-	OOBURL  string
+	Session   context.Context
+	Encrypted bool
+	Room      string
+	Nick      string
+	BareJID   string
+	Body      string
+	OOBURL    string
 }
 
 type xmppUploadSlot struct {
@@ -136,11 +139,11 @@ func newXMPPClient(cfg xmppConfig, onMsg func(xmppIncoming)) (*xmppClient, error
 		nick = "openiris"
 	}
 	return &xmppClient{
-		cfg:     cfg,
-		user:    parts[0],
-		domain:  parts[1],
-		host:    host,
-		port:    port,
+		cfg:          cfg,
+		user:         parts[0],
+		domain:       parts[1],
+		host:         host,
+		port:         port,
 		room:         room,
 		nick:         nick,
 		members:      make(map[string]xmppMember),
@@ -340,7 +343,7 @@ func (c *xmppClient) runLoop() {
 		default:
 		}
 		if err := c.connectAndServe(); err != nil {
-			log.Printf("xmpp: %v; reconnecting in 5s", err)
+			log.Print("xmpp: connection closed; reconnecting in 5s")
 		}
 		c.mu.Lock()
 		c.ready = false
@@ -412,6 +415,12 @@ func (c *xmppClient) connectAndServe() error {
 	if err != nil {
 		return fmt.Errorf("dial %s: %w", addr, err)
 	}
+	return c.serve(conn)
+}
+
+func (c *xmppClient) serve(conn net.Conn) error {
+	session, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	c.mu.Lock()
 	c.conn = conn
 	c.members = make(map[string]xmppMember)
@@ -443,8 +452,6 @@ func (c *xmppClient) connectAndServe() error {
 	oobBuf := ""
 	mechBuf := ""
 	challengeBuf := ""
-	jidBuf := ""
-	inJID := false
 	curSlot := xmppUploadSlot{}
 	inPutHeader := false
 	curHdrName := ""
@@ -459,8 +466,6 @@ func (c *xmppClient) connectAndServe() error {
 	omemoKeyBuf := ""
 	omemoIVBuf := ""
 	omemoPayloadBuf := ""
-	omemoNS := ""
-	omemoRIDs := []string{}
 	pepDevices := []uint32{}
 
 	pingDone := make(chan struct{})
@@ -504,14 +509,13 @@ func (c *xmppClient) connectAndServe() error {
 				stanzaType = xmlAttr(elem, "type")
 				stanzaFrom = xmlAttr(elem, "from")
 				stanzaID = xmlAttr(elem, "id")
-				bodyBuf, mechBuf, challengeBuf, jidBuf = "", "", "", ""
+				bodyBuf, mechBuf, challengeBuf = "", "", ""
 				oobBuf = ""
 				inDelay = false
 				inOOB, inOOBURL = false, false
 				inEncrypted, inOmemoKey, inOmemoIV, inOmemoPayload = false, false, false, false
 				omemoSID, omemoKeyMatch, omemoKeyPrekey = 0, false, false
-				omemoKeyBuf, omemoIVBuf, omemoPayloadBuf, omemoNS = "", "", "", ""
-				omemoRIDs = omemoRIDs[:0]
+				omemoKeyBuf, omemoIVBuf, omemoPayloadBuf = "", "", ""
 				if stanzaID == "omemo_dl_get" {
 					pepDevices = pepDevices[:0]
 				}
@@ -529,18 +533,17 @@ func (c *xmppClient) connectAndServe() error {
 					mechBuf = ""
 				}
 			case "message":
-				if local == "body" {
+				if local == "body" && depth == 3 {
 					inBody = true
-				} else if local == "delay" || (local == "x" && xmlAttr(elem, "xmlns") == "jabber:x:delay") {
+				} else if local == "delay" || (local == "x" && elem.Name.Space == "jabber:x:delay") {
 					inDelay = true
-				} else if local == "x" && xmlAttr(elem, "xmlns") == "jabber:x:oob" {
+				} else if local == "x" && elem.Name.Space == "jabber:x:oob" {
 					inOOB = true
 				} else if inOOB && local == "url" {
 					inOOBURL = true
 					oobBuf = ""
 				} else if local == "encrypted" && (elem.Name.Space == "eu.siacs.conversations.axolotl" || elem.Name.Space == "urn:xmpp:omemo:2") {
 					inEncrypted = true
-					omemoNS = elem.Name.Space
 				} else if inEncrypted && local == "header" {
 					if sid, err := strconv.ParseUint(xmlAttr(elem, "sid"), 10, 32); err == nil {
 						omemoSID = uint32(sid)
@@ -548,7 +551,6 @@ func (c *xmppClient) connectAndServe() error {
 				} else if inEncrypted && local == "key" {
 					ridStr := xmlAttr(elem, "rid")
 					if ridStr != "" {
-						omemoRIDs = append(omemoRIDs, ridStr)
 						if c.omemo != nil {
 							if rid, err := strconv.ParseUint(ridStr, 10, 32); err == nil && uint32(rid) == c.omemo.DeviceID() {
 								inOmemoKey = true
@@ -568,11 +570,10 @@ func (c *xmppClient) connectAndServe() error {
 				}
 			case "presence":
 				if local == "item" {
-					if slash := strings.IndexByte(stanzaFrom, '/'); slash >= 0 {
+					if slash := strings.IndexByte(stanzaFrom, '/'); slash >= 0 && stanzaFrom[:slash] == c.room {
 						nick := stanzaFrom[slash+1:]
 						c.mu.Lock()
-						m := c.members[nick]
-						m.Nick = nick
+						m := xmppMember{Nick: nick}
 						if j := xmlAttr(elem, "jid"); j != "" {
 							if s := strings.IndexByte(j, '/'); s >= 0 {
 								j = j[:s]
@@ -593,12 +594,10 @@ func (c *xmppClient) connectAndServe() error {
 						c.mu.Unlock()
 					}
 				} else if stanzaType == "error" && elem.Name.Space == "urn:ietf:params:xml:ns:xmpp-stanzas" {
-					log.Printf("xmpp: presence error from %s: %s", stanzaFrom, local)
+					log.Print("xmpp: presence error")
 				}
 			case "iq":
-				if local == "jid" {
-					inJID = true
-				} else if stanzaID == "omemo_dl_get" && local == "device" {
+				if stanzaID == "omemo_dl_get" && local == "device" {
 					if devID, err := strconv.ParseUint(xmlAttr(elem, "id"), 10, 32); err == nil {
 						pepDevices = append(pepDevices, uint32(devID))
 					}
@@ -614,7 +613,7 @@ func (c *xmppClient) connectAndServe() error {
 						c.mu.Lock()
 						c.uploadDomain = stanzaFrom
 						c.mu.Unlock()
-						log.Printf("xmpp: discovered http upload (xep-0363): %s", stanzaFrom)
+						log.Print("xmpp: discovered http upload (xep-0363)")
 					}
 				} else if strings.HasPrefix(stanzaID, "up_") {
 					switch local {
@@ -646,8 +645,6 @@ func (c *xmppClient) connectAndServe() error {
 				omemoIVBuf += text
 			case inOmemoPayload:
 				omemoPayloadBuf += text
-			case inJID:
-				jidBuf += text
 			case inPutHeader:
 				curHdrVal += text
 			}
@@ -672,8 +669,6 @@ func (c *xmppClient) connectAndServe() error {
 				inOmemoIV = false
 			} else if local == "payload" {
 				inOmemoPayload = false
-			} else if local == "jid" {
-				inJID = false
 			} else if local == "header" && inPutHeader {
 				inPutHeader = false
 				if curHdrName != "" && curSlot.headers != nil {
@@ -793,7 +788,7 @@ func (c *xmppClient) connectAndServe() error {
 					return fmt.Errorf("xmpp SASL auth failed")
 				case "iq":
 					if stanzaID == "bind_1" && stanzaType == "result" {
-						log.Printf("xmpp: bound jid %s", jidBuf)
+						log.Print("xmpp: resource bound")
 						state = "session"
 						_ = c.sendRaw("<iq type='set' id='sess_1'><session xmlns='urn:ietf:params:xml:ns:xmpp-session'/></iq>")
 					} else if stanzaID == "sess_1" {
@@ -822,7 +817,7 @@ func (c *xmppClient) connectAndServe() error {
 								"<iq type='get' id='omemo_dl_get'><pubsub xmlns='http://jabber.org/protocol/pubsub'><items node='eu.siacs.conversations.axolotl.devicelist'/></pubsub></iq>",
 							)
 						}
-						log.Printf("xmpp: joined %s as %s", c.room, c.nick)
+						log.Print("xmpp: room join requested")
 					} else if stanzaID == "omemo_dl_get" && c.omemo != nil {
 						if dlIQ := c.omemo.BuildDevicelistIQ("omemo_dl_pub", pepDevices); dlIQ != "" {
 							_ = c.sendRaw(dlIQ)
@@ -844,28 +839,26 @@ func (c *xmppClient) connectAndServe() error {
 							}
 						}
 					} else if stanzaType == "error" && strings.HasPrefix(stanzaID, "mod_") {
-						log.Printf("xmpp: moderation IQ %s returned error from %s", stanzaID, stanzaFrom)
+						log.Print("xmpp: moderation request failed")
 					}
 				case "message":
 					if stanzaType == "groupchat" && !inDelay {
 						if slash := strings.IndexByte(stanzaFrom, '/'); slash >= 0 {
 							room := stanzaFrom[:slash]
 							nick := stanzaFrom[slash+1:]
-							if nick == "" || nick == c.nick {
+							if room != c.room || nick == "" || strings.EqualFold(nick, c.nick) {
 								break
 							}
-							member, _ := c.MemberByNick(nick)
+							c.mu.Lock()
+							member := c.members[nick]
+							c.mu.Unlock()
 							if inEncrypted {
-								if c.omemo == nil || !omemoKeyMatch || omemoPayloadBuf == "" {
-									log.Printf("xmpp: omemo skipped (no key for rid=%d) from %s ns=%s sid=%d rids=[%s]",
-										c.omemo.DeviceID(), stanzaFrom, omemoNS, omemoSID, strings.Join(omemoRIDs, ","))
-									_ = c.SendRoom(fmt.Sprintf("%s: pls add me on contact! ):<", nick))
-								} else if member.BareJID == "" {
-									log.Printf("xmpp: omemo skipped (unknown bare jid) for %s", nick)
+								if c.omemo == nil || !omemoKeyMatch || omemoPayloadBuf == "" || member.BareJID == "" {
+									break
 								} else if plaintext, ok := c.omemo.Decrypt(member.BareJID, omemoSID, omemoKeyBuf, omemoKeyPrekey, omemoIVBuf, omemoPayloadBuf); ok {
-									log.Printf("xmpp: omemo decrypted message from %s", nick)
 									if c.onMsg != nil && strings.TrimSpace(plaintext) != "" {
 										c.onMsg(xmppIncoming{
+											Session: session, Encrypted: true,
 											Room:    room,
 											Nick:    nick,
 											BareJID: member.BareJID,
@@ -876,6 +869,7 @@ func (c *xmppClient) connectAndServe() error {
 								}
 							} else if (strings.TrimSpace(bodyBuf) != "" || strings.TrimSpace(oobBuf) != "") && c.onMsg != nil {
 								c.onMsg(xmppIncoming{
+									Session: session,
 									Room:    room,
 									Nick:    nick,
 									BareJID: member.BareJID,

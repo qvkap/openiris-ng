@@ -18,7 +18,7 @@ func startXMPPAdapter(cfg xmppConfig) {
 	}
 	client, err := newXMPPClient(cfg, handleXMPPMessage)
 	if err != nil {
-		logPrintf("xmpp: disabled (%v)", err)
+		logPrintf("xmpp: disabled (invalid configuration)")
 		return
 	}
 	globalXMPPClient = client
@@ -116,10 +116,18 @@ func xmppReply(text string) {
 }
 
 func handleXMPPMessage(msg xmppIncoming) {
-	if globalXMPPClient == nil {
+	client := globalXMPPClient
+	if client == nil || msg.Room != client.room || msg.Nick == "" || strings.EqualFold(msg.Nick, client.nick) || msg.Encrypted {
 		return
 	}
-	chatID := allowedChatID
+	if prompt, addressed := xmppAddress(msg.Body, client.nick); addressed {
+		localChat.startXMPP(client, msg, prompt)
+		return
+	}
+	if containsCredential(msg.Nick, msg.OOBURL) || (firstField(msg.Body) != "привязать" && containsCredential(msg.Body)) {
+		return
+	}
+	chatID := configuredChatID()
 	userKey := xmppUserKey(msg.BareJID, msg.Nick)
 	userID := xmppEffectiveUserID(userKey)
 	username := msg.Nick
@@ -127,19 +135,33 @@ func handleXMPPMessage(msg xmppIncoming) {
 		username = msg.BareJID
 	}
 	updateUserActivity(userID, chatID, username, msg.Nick)
-	bridgeForwardXMPPToTG(msg)
 
 	text := strings.TrimSpace(msg.Body)
 	textLow := strings.ToLower(text)
 	parts := strings.Fields(text)
 	if len(parts) == 0 {
+		bridgeForwardXMPPToTG(msg)
 		return
 	}
 	cmd := strings.ToLower(parts[0])
-	senderMember, hasSenderMember := globalXMPPClient.MemberByNick(msg.Nick)
+	if isPunishment(cmd) {
+		if len(parts) < 2 {
+			return
+		}
+		target := strings.TrimPrefix(parts[1], "@")
+		member, found := client.MemberByNick(target)
+		if found {
+			parts[1] = member.Nick
+		} else if cmd != "бан" || !strings.Contains(target, "@") {
+			return
+		}
+	}
+	client.mu.Lock()
+	senderMember, hasSenderMember := client.members[msg.Nick]
+	client.mu.Unlock()
 	isAdmin := xmppIsAdmin(userID, chatID, senderMember, hasSenderMember)
 
-	if rpAction, ok := rpCommands[cmd]; ok && len(parts) >= 2 {
+	if rpAction, ok := configuredRP(cmd); ok && len(parts) >= 2 {
 		targetNick := strings.Join(parts[1:], " ")
 		xmppReply(fmt.Sprintf("🎭 | %s %s %s", msg.Nick, rpAction, targetNick))
 		return
@@ -892,6 +914,7 @@ func handleXMPPMessage(msg xmppIncoming) {
 		sendModList(chatID, "SELECT COALESCE(NULLIF(u.nickname,''), NULLIF(u.first_name,''), u.username), COALESCE(w.reason,'') FROM warns w LEFT JOIN users u ON u.user_id = w.user_id AND u.chat_id = w.chat_id WHERE w.chat_id = ? ORDER BY w.id DESC LIMIT 15", "⚠️ Варнлист", "Варнлист пуст.")
 		return
 	}
+	bridgeForwardXMPPToTG(msg)
 }
 
 func sendModList(chatID int64, query, title, emptyMsg string) {

@@ -152,11 +152,20 @@ func canUseCommand(bot *telego.Bot, msg *telego.Message, commandKey string) bool
 	}
 	enabled, minRank := getCommandSetting(msg.Chat.ID, commandKey)
 	if !enabled {
-		sendMsg(bot, msg.Chat.ID, "🚫 | Эта команда отключена в настройках чата.")
+		sendInTopic(bot, msg, "🚫 | Эта команда отключена в настройках чата.")
 		return false
 	}
-	sendMsg(bot, msg.Chat.ID, fmt.Sprintf("🚫 | Для этой команды нужен ранг не ниже: %s.", html.EscapeString(irisRankTitle(msg.Chat.ID, minRank))))
+	sendInTopic(bot, msg, fmt.Sprintf("🚫 | Для этой команды нужен ранг не ниже: %s.", html.EscapeString(irisRankTitle(msg.Chat.ID, minRank))))
 	return false
+}
+
+func xmppChatAllowed(chatID, userID int64, identified bool) bool {
+	enabled, minRank := getCommandSetting(chatID, "ai_chat")
+	if !enabled || minRank <= 0 {
+		return enabled
+	}
+	var rank int
+	return identified && db.QueryRow("SELECT rank FROM users WHERE user_id = ? AND chat_id = ?", userID, chatID).Scan(&rank) == nil && rank >= minRank
 }
 
 func canUserAccessCommand(chatID int64, userID int64, commandKey string, bot *telego.Bot) bool {

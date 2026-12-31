@@ -753,11 +753,28 @@ func isClanBanned(clanID int64, userID int64) bool {
 }
 
 func sendMsg(bot *telego.Bot, chatID int64, text string, parseMode ...string) {
+	sendToThread(bot, chatID, 0, text, parseMode...)
+}
+
+func topicID(msg *telego.Message) int {
+	if msg.IsTopicMessage {
+		return msg.MessageThreadID
+	}
+	return 0
+}
+
+func sendInTopic(bot *telego.Bot, msg *telego.Message, text string, parseMode ...string) {
+	sendToThread(bot, msg.Chat.ID, topicID(msg), text, parseMode...)
+}
+
+func sendToThread(bot *telego.Bot, chatID int64, thread int, text string, parseMode ...string) {
 	pm := telego.ModeHTML
 	if len(parseMode) > 0 {
 		pm = parseMode[0]
 	}
-	msg, err := bot.SendMessage(tu.Message(tu.ID(chatID), text).WithParseMode(pm))
+	p := tu.Message(tu.ID(chatID), text).WithParseMode(pm)
+	p.MessageThreadID = thread
+	msg, err := bot.SendMessage(p)
 	if err != nil || msg == nil || chatID > 0 {
 		return
 	}

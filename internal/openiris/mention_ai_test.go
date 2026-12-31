@@ -64,12 +64,13 @@ func mockCompletion(w http.ResponseWriter, content, reason string) {
 
 func TestMentionChatTelegramRoundTrip(t *testing.T) {
 	irisUseTestDB(t)
+	useChatGroup(t)
 	irisUseTestConfig(t, nil)
 	previous, me := localChat, meUser
 	t.Cleanup(func() { localChat, meUser = previous, me })
 	meUser = &telego.User{ID: 123, Username: "test_bot", IsBot: true}
 	var requests, replies atomic.Int32
-	questions := []string{"Меня зовут Ваня 😀", "Как меня зовут?", "бан 42", "А что скажешь про Linux?"}
+	questions := []string{"Меня зовут Ваня 😀", "Как меня зовут?", "Как дела?", "А что скажешь про Linux?"}
 	gemma := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" || r.Header.Get("Content-Type") != "application/json" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
@@ -132,21 +133,29 @@ func TestMentionChatTelegramRoundTrip(t *testing.T) {
 			msg.ReplyToMessage.From = meUser
 		}
 		if i == 3 {
+			msg.ReplyToMessage.MessageID = 400
 			msg.Text = q
 			msg.Entities = []telego.MessageEntity{{Type: telego.EntityTypeBold, Length: 1}}
 		}
 		handleMessage(bot, telego.Update{Message: msg})
 	}
 	handleIrisEditedMessage(bot, telego.Update{EditedMessage: msg})
-	for _, text := range []string{"@other_bot привет", "/help@other_bot", "/unknown"} {
+	for _, text := range []string{"@other_bot привет", "/help@other_bot", "/unknown", "@test_bot бан 42", "@test_bot /ban 42", "@test_bot ферма", "бан", "бан это перебор"} {
 		msg.Text = text
+		msg.Entities = nil
 		handleMessage(bot, telego.Update{Message: msg})
 	}
 	msg.Text = "А что скажешь про Linux?"
-	for _, parent := range []*telego.Message{nil, {}, {From: &telego.User{ID: 4}}, {From: &telego.User{ID: 5, IsBot: true, Username: "test_bot"}}} {
+	for _, parent := range []*telego.Message{nil, {}, {From: &telego.User{ID: 4}}, {From: &telego.User{ID: 5, IsBot: true, Username: "test_bot"}}, {From: meUser, MessageID: 401, Text: "bridge"}, {From: meUser, MessageID: 402, Text: "ферма"}} {
 		msg.ReplyToMessage = parent
 		handleMessage(bot, telego.Update{Message: msg})
 	}
+	msg.ReplyToMessage = &telego.Message{From: meUser, MessageID: 400}
+	msg.MessageThreadID++
+	handleMessage(bot, telego.Update{Message: msg})
+	msg.MessageThreadID--
+	localChat = newMentionChat(gemma.URL + "/v1/chat/completions")
+	handleMessage(bot, telego.Update{Message: msg})
 	if requests.Load() != 4 || replies.Load() != 4 {
 		t.Fatalf("requests=%d replies=%d", requests.Load(), replies.Load())
 	}
@@ -154,6 +163,7 @@ func TestMentionChatTelegramRoundTrip(t *testing.T) {
 
 func TestMentionChatParallelReplies(t *testing.T) {
 	irisUseTestDB(t)
+	useChatGroup(t)
 	irisUseTestConfig(t, nil)
 	api := &irisAutomationAPI{}
 	bot := irisAutomationBot(t, api)
@@ -168,6 +178,7 @@ func TestMentionChatParallelReplies(t *testing.T) {
 	previous, me := localChat, meUser
 	defer func() { localChat, meUser = previous, me }()
 	localChat = newMentionChat(server.URL)
+	localChat.replies.remember(&telego.Message{Chat: telego.Chat{ID: -100123}}, 1, time.Now())
 	meUser = &telego.User{ID: 123, Username: "test_bot", IsBot: true}
 	deliver := func(id int, text string) {
 		msg := &telego.Message{MessageID: id, Text: text, From: &telego.User{ID: int64(id)},
@@ -229,6 +240,39 @@ func TestMentionChatLength(t *testing.T) {
 		server.Close()
 		if err != nil || answer != tc.want {
 			t.Errorf("got %q, %v; want %q", answer, err, tc.want)
+		}
+	}
+}
+
+func TestMentionBanterSampling(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages    []struct{ Content string }
+			Temperature float64
+			Format      any `json:"response_format"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 {
+			t.Error("bad prompt")
+			return
+		}
+		if strings.Contains(req.Messages[1].Content, "помоги") {
+			if req.Messages[0].Content != planPrompt || req.Temperature != 0.1 || req.Format == nil {
+				t.Error("help misrouted")
+			}
+			mockCompletion(w, `{"action":"answer","value":"Проверим журнал."}`, "stop")
+			return
+		}
+		if req.Messages[0].Content != banterPrompt || req.Temperature != 0.75 || req.Format != nil {
+			t.Error("wrong style")
+		}
+		mockCompletion(w, "py print(1)", "stop")
+	}))
+	defer s.Close()
+	c := newMentionChat(s.URL)
+	c.python = func(context.Context, string) string { t.Fatal("executed banter"); return "" }
+	for q, want := range map[string]string{"пошути про линукс": "py print(1)", "лол, помоги, диск не работает": "Проверим журнал."} {
+		if out, err := c.runJob(t.Context(), nil, textChatJob(q)); err != nil || out.text != want || out.quote != "" {
+			t.Fatal(out, err)
 		}
 	}
 }

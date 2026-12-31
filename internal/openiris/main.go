@@ -1,42 +1,52 @@
 package openiris
 
 import (
-	"fmt"
 	"log"
 	"strings"
 
 	"github.com/mymmrac/telego"
 	th "github.com/mymmrac/telego/telegohandler"
-	tu "github.com/mymmrac/telego/telegoutil"
 )
+
+func configuredGroup(chat telego.Chat) bool {
+	return (chat.Type == telego.ChatTypeGroup || chat.Type == telego.ChatTypeSupergroup) && chat.ID != 0 && chat.ID == configuredChatID()
+}
+
+func configuredChatID() int64 {
+	appCfgMu.RLock()
+	defer appCfgMu.RUnlock()
+	return allowedChatID
+}
 
 func Run() {
 	initDB()
 	initConfig()
-	startXMPPAdapter(appCfg.XMPP)
 	if strings.TrimSpace(botToken) == "" {
 		if appCfg.XMPP.Enabled {
+			startXMPPAdapter(appCfg.XMPP)
 			log.Println("OpenIris запущен в режиме XMPP-only (bot.token не задан)")
 			select {}
 		}
 		log.Fatal("bot.token is required")
 	}
 	// Financial bearer codes and bridge content must not enter debug logs.
-	botOpts := []telego.BotOption{telego.WithDefaultLogger(false, true), telego.WithAPICaller(newTelegramCaller())}
+	botOpts := []telego.BotOption{telego.WithDiscardLogger(), telego.WithAPICaller(newTelegramCaller())}
 	if strings.TrimSpace(appCfg.Bot.APIBase) != "" {
 		botOpts = append(botOpts, telego.WithAPIServer(strings.TrimRight(strings.TrimSpace(appCfg.Bot.APIBase), "/")))
 	}
 	bot, err := telego.NewBot(botToken, botOpts...)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("Telegram: invalid bot settings")
 	}
 	globalTGBot = bot
-	startNewsWorker(bot, appCfg.News)
 
 	meUser, err = bot.GetMe()
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("Telegram: getMe failed")
 	}
+	xmpp, news := appCfg.XMPP, appCfg.News
+	startXMPPAdapter(xmpp)
+	startNewsWorker(bot, news)
 	stopTimers := startIrisTimerWorker(bot)
 	defer stopTimers()
 	stopVotes := startIrisVoteWorker()
@@ -44,31 +54,18 @@ func Run() {
 
 	updates, err := bot.UpdatesViaLongPolling(nil)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("Telegram: polling failed")
 	}
 	bh, err := th.NewBotHandler(bot, updates)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("Telegram: handler initialization failed")
 	}
 	defer bh.Stop()
 	defer bot.StopLongPolling()
 
 	bh.Handle(func(bot *telego.Bot, update telego.Update) {
-		link := fmt.Sprintf("https://t.me/%s?startgroup=true&admin=restrict_members+ban_users+delete_messages+invite_users+pin_messages", meUser.Username)
-		kb := tu.InlineKeyboard(tu.InlineKeyboardRow(tu.InlineKeyboardButton("➕ Добавить в группу").WithURL(link)))
-		_, _ = bot.SendMessage(
-			tu.Message(
-				tu.ID(update.Message.Chat.ID),
-				"Привет! Для продолжения добавь меня в свою группу.\n\n<b>Мне понадобятся права на:</b>\n- Удаление сообщений\n- Блокировку и ограничение пользователей\n- Закрепление сообщений\n- Управление администраторами",
-			).WithReplyMarkup(kb).WithParseMode(telego.ModeHTML),
-		)
-	}, func(u telego.Update) bool {
-		return u.Message != nil && u.Message.Chat.Type == telego.ChatTypePrivate && strings.HasPrefix(u.Message.Text, "/start")
-	})
-
-	bh.Handle(func(bot *telego.Bot, update telego.Update) {
 		event := update.MyChatMember
-		if event.Chat.Type != telego.ChatTypeGroup && event.Chat.Type != telego.ChatTypeSupergroup {
+		if !configuredGroup(event.Chat) {
 			return
 		}
 		if event.NewChatMember.MemberStatus() == telego.MemberStatusMember || event.NewChatMember.MemberStatus() == telego.MemberStatusAdministrator {
@@ -78,7 +75,7 @@ func Run() {
 
 	bh.Handle(func(bot *telego.Bot, update telego.Update) {
 		msg := update.Message
-		if msg.Chat.Type != telego.ChatTypeGroup && msg.Chat.Type != telego.ChatTypeSupergroup {
+		if !configuredGroup(msg.Chat) {
 			return
 		}
 		welcomeMsg := getConfiguredWelcomeMessage()

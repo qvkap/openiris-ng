@@ -29,6 +29,7 @@ import (
 
 func TestMentionChatRetorts(t *testing.T) {
 	irisUseTestDB(t)
+	useChatGroup(t)
 	irisUseTestConfig(t, nil)
 	api := &irisAutomationAPI{}
 	bot := irisAutomationBot(t, api)
@@ -55,7 +56,7 @@ func TestMentionChatRetorts(t *testing.T) {
 	handleMessage(bot, telego.Update{Message: msg})
 	api.mu.Lock()
 	defer api.mu.Unlock()
-	if len(api.Texts) != 6 {
+	if len(api.Texts) != 1 {
 		t.Fatalf("unexpected replies: %v", api.Texts)
 	}
 	for _, reply := range api.Texts {
@@ -106,6 +107,7 @@ func chatTestImage(t *testing.T) []byte {
 
 func TestMentionPhotoTelegram(t *testing.T) {
 	irisUseTestDB(t)
+	useChatGroup(t)
 	irisUseTestConfig(t, nil)
 	old, me := localChat, meUser
 	defer func() { localChat, meUser = old, me }()
@@ -156,7 +158,9 @@ func TestMentionPhotoTelegram(t *testing.T) {
 	handleMessage(bot, telego.Update{Message: msg})
 	msg.Caption = ""
 	msg.CaptionEntities = nil
-	msg.ReplyToMessage = &telego.Message{From: meUser, Text: "SECRET"}
+	msg.ReplyToMessage = &telego.Message{From: meUser, Text: "SECRET", MessageID: 122}
+	handleMessage(bot, telego.Update{Message: msg})
+	msg.ReplyToMessage.MessageID = 123
 	handleMessage(bot, telego.Update{Message: msg})
 	server.Close()
 	if calls != 2 || replies != 2 {
@@ -207,6 +211,39 @@ func TestMentionQueueCancellation(t *testing.T) {
 	c.answer(ctx, bot, m, "вопрос")
 	if _, busy := c.active.Load(m.From.ID); busy || len(c.slots) != 2 {
 		t.Fatal("leaked request after cancellation")
+	}
+}
+
+func TestMentionSearchPrivacy(t *testing.T) {
+	const marker = "fixture-needle"
+	irisUseTestConfig(t, func(cfg *appConfig) { cfg.XMPP.Password = marker })
+	c := newMentionChat("http://model.invalid")
+	c.client.Transport = chatSearchTransport(func(*http.Request) (*http.Response, error) { t.Error("sensitive lookup"); return nil, io.EOF })
+	if hits, problem := c.lookup(t.Context(), marker); len(hits) != 0 || problem == "" {
+		t.Fatal("expected refusal")
+	}
+	c.client.Transport = chatSearchTransport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		switch r.URL.Host {
+		case "model.invalid":
+			data, _ := io.ReadAll(r.Body)
+			if bytes.Contains(data, []byte(marker)) || bytes.Contains(data, []byte("BAD")) {
+				t.Error("unfiltered prompt")
+			}
+			mockCompletion(w, "Компилятор.", "stop")
+		case "ru.wikipedia.org":
+			fmt.Fprint(w, `{"query":{"pages":[{"pageid":1,"title":"LLVM","extract":"fixture-needle"}]}}`)
+		case "api.mwmbl.org":
+			fmt.Fprint(w, `[{"url":"https://test.invalid/fixture-needle","title":[{"value":"LLVM BAD"}]},{"url":"https://test.invalid/","title":[{"value":"LLVM fixture-needle"}]},{"url":"https://llvm.org/","title":[{"value":"LLVM"}],"extract":[{"value":"Компилятор"}]}]`)
+		default:
+			t.Error("unexpected network call")
+		}
+		return w.Result(), nil
+	})
+	hits, problem := c.lookup(t.Context(), "LLVM")
+	out := c.searchResult(t.Context(), "Что такое LLVM?", hits, problem)
+	if len(hits) != 1 || out.text != "Компилятор." || out.quote != "Источники:\n1. LLVM\nhttps://llvm.org/" {
+		t.Fatal("incorrect source filtering")
 	}
 }
 

@@ -25,25 +25,38 @@ Text runs locally on **Gemma 4 E2B DECKARD HERETIC UNCENSORED Thinking**
 ([DavidAU](https://huggingface.co/DavidAU/gemma-4-E2B-it-The-DECKARD-HERETIC-UNCENSORED-Thinking),
 [mradermacher Q4_K_M](https://huggingface.co/mradermacher/gemma-4-E2B-it-The-DECKARD-HERETIC-UNCENSORED-Thinking-GGUF/tree/00d8b86fe75afcbc3031f14eda4a8b75c13d285b)).
 No cloud model or API key is needed. Internet search **does** contact third parties.
-In a Telegram group, start a text message with the bot's actual username,
-for example `@your_bot привет`, or reply directly to a message from the bot.
-Commands such as `/q` still work on replies. The bot must receive group messages
+In the configured Telegram group (`allowed-chat-id`), start a message with the
+bot's username, e.g. `@your_bot привет`, or reply to a **chat answer** in the
+same topic. Iris remembers only the last 1024 answer-part IDs for up to 24 hours
+in RAM. After restart or expiry, use the mention again. Replies to the bridge,
+commands, errors and queue notices don't start a conversation. Commands such
+as `/q` still work on replies. The bot must receive group messages
 (admin rights or group privacy disabled via BotFather). It replies in the same topic.
 
-Iris speaks informal Russian with a sharp tongue and a soft spot for Linux.
-Common insults trigger local one-liners even without an address. This is a word
-list, so it can miss slang and react to a quoted insult. Filters and commands
-take precedence. Unaddressed messages never invoke external tools. The model
+Iris uses informal Russian, jokes about Linux and takes requests for help
+seriously. Addressed `zov` gets a fixed local response regardless of case.
+Unaddressed insults no longer trigger replies. Leading `@your_bot бан 42`
+does not execute a command or start chat. The model
 sees the current prompt and, for vision, its attached image. Search summaries
 also use the returned snippets. No conversation history, sender details or
 replied-to message are passed to either model. Existing group
-moderation, quote cache and XMPP relay still apply.
+moderation and quote cache still apply. Private Telegram operations remain
+membership-gated; there is no private AI chat.
+
+In the configured XMPP room, use `Ирис, привет`, `nick: py print(6 * 7)` or
+`@nick найди Linux` with the configured bot nickname. Text tools work in both
+networks; images and uploaded scripts are Telegram-only. Chat questions and
+answers are not bridged. XMPP history, self-echoes and OMEMO messages are
+ignored: the bot cannot send a confidential group reply. Disconnecting cancels
+pending XMPP chat jobs. A verified JID link shares the Telegram request limit;
+a nickname alone cannot grant rank. XMPP accepts at most 16 outstanding jobs.
 
 Text uses two CPU threads, 2048 context tokens per slot, up to 384 output tokens
-and temperature 0.1. Incomplete tool plans are never executed. Long answers
+and temperature 0.1. Explicit banter such as `пошути про Linux` uses 0.75,
+128 output tokens and no tools. Incomplete tool plans are never executed. Long answers
 are split for Telegram. Processing has a three-minute deadline after queueing.
-Each Telegram user can have one pending or active request
-across groups. Two generations can run concurrently; additional users receive
+Each participant can have one pending or active request.
+Two generations can run concurrently; additional users receive
 a queue acknowledgement and their requests wait for a free worker. Python/OCR
 and search have separate worker pools. The text model sleeps after five idle
 minutes; waking it up may take time. Use `-дк ии` to disable chat or `+дк ии`
@@ -110,11 +123,16 @@ Python output, Telegram blockquotes or search results. The bot quotes the
 script it ran or the actual result titles and links below its answer.
 
 Automatic searches send up to six terms from the question to Mwmbl and Russian
-Wikipedia. Obvious sensitive patterns are blocked, but filtering is imperfect.
+Wikipedia. Iris rejects requests for credentials locally and checks for configured
+secrets and recognizable token patterns before chat, relay and search. This
+does not reliably detect arbitrary secrets, especially inside images or files.
 Never include private information. Say `без интернета` or `без запуска` in
 an ordinary question for a text-only reply. Search uses snippets, not full pages;
 they may be irrelevant or stale. A link is not proof the claim is correct.
-If summarization fails, Iris can return the snippets themselves.
+Results must share a subject term with the query. Common gambling promotions
+are filtered before summarization and citation. These checks are heuristic.
+If Iris cannot confirm the answer, it omits citations. If summarization fails,
+Iris can return the filtered snippets themselves.
 
 - `@your_bot найди в интернете Linux` or `@your_bot поиск Linux`: sends the
   query (one line, up to 300 UTF-16 units) to Mwmbl and Russian Wikipedia in

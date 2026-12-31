@@ -21,7 +21,7 @@ func handleFarm(bot *telego.Bot, msg *telego.Message) {
 	if lTime.Valid && lTime.String != "" {
 		if lt, err := time.Parse(time.RFC3339Nano, lTime.String); err == nil && now.Sub(lt) < farmCooldown {
 			wait := farmCooldown - now.Sub(lt)
-			sendMsg(bot, msg.Chat.ID, fmt.Sprintf("⏳ | Ферма пока отдыхает. Возвращайтесь через <b>%dч %dм</b>.", int(wait.Hours()), int(wait.Minutes())%60))
+			sendInTopic(bot, msg, fmt.Sprintf("⏳ | Ферма пока отдыхает. Возвращайтесь через <b>%dч %dм</b>.", int(wait.Hours()), int(wait.Minutes())%60))
 			return
 		}
 	}
@@ -34,7 +34,7 @@ func handleFarm(bot *telego.Bot, msg *telego.Message) {
 	earned := int64(float64(base) * rMult * vMult)
 	result, err := db.Exec("UPDATE users SET balance = balance + ?, last_farm_time = ? WHERE user_id = ? AND chat_id = ? AND COALESCE(last_farm_time, '') = ? AND balance <= ?", earned, now.Format(time.RFC3339Nano), msg.From.ID, msg.Chat.ID, lTime.String, irisMaxBalance-earned)
 	if err := irisRequireAffected(result, err); err != nil {
-		sendMsgPlain(bot, msg.Chat.ID, "❌ | Не удалось начислить урожай: ферма уже собрана другим запросом, достигнут лимит баланса или БД недоступна.")
+		sendInTopic(bot, msg, "❌ | Не удалось начислить урожай: ферма уже собрана другим запросом, достигнут лимит баланса или БД недоступна.", "")
 		return
 	}
 	var newBal int64
@@ -44,7 +44,7 @@ func handleFarm(bot *telego.Bot, msg *telego.Message) {
 		out += "\n💎 <b>VIP бонус:</b> x1.5"
 	}
 	out += fmt.Sprintf("\n\n💰 <b>Итого заработано:</b> %d монет!\n💳 <b>Ваш баланс:</b> %d", earned, newBal)
-	sendMsg(bot, msg.Chat.ID, out)
+	sendInTopic(bot, msg, out)
 }
 
 func handleReputation(bot *telego.Bot, msg *telego.Message, isAdd bool) {
@@ -112,7 +112,7 @@ func handleRepTop(bot *telego.Bot, msg *telego.Message) {
 }
 
 func handleEconomyAndRep(bot *telego.Bot, msg *telego.Message, textLow string) {
-	if textLow == "фарма" || textLow == "ферма" {
+	if identifyEconomyCommandKey(textLow, "") == "farm" {
 		handleFarm(bot, msg)
 	} else if textLow == "+реп" {
 		handleReputation(bot, msg, true)
