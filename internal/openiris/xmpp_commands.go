@@ -121,7 +121,9 @@ func handleXMPPMessage(msg xmppIncoming) {
 		return
 	}
 	if prompt, addressed := xmppAddress(msg.Body, client.nick); addressed {
-		localChat.startXMPP(client, msg, prompt)
+		if mentionAIEnabled {
+			localChat.startXMPP(client, msg, prompt)
+		}
 		return
 	}
 	if containsCredential(msg.Nick, msg.OOBURL) || (firstField(msg.Body) != "привязать" && containsCredential(msg.Body)) {

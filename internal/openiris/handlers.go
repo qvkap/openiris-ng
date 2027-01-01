@@ -46,7 +46,7 @@ func handleMessage(bot *telego.Bot, update telego.Update) {
 	}
 	ctx := update.Context()
 	// A leading @ is never authorization to execute a command, even in a reply.
-	if localChat.handleMention(ctx, bot, msg, username) {
+	if mentionAIEnabled && localChat.handleMention(ctx, bot, msg, username) {
 		return
 	}
 	if sensitive {
@@ -55,7 +55,7 @@ func handleMessage(bot *telego.Bot, update telego.Update) {
 		text := normalizeIrisCommand(msg.Text, username)
 		if irisExtensionKey(text) == "checks" || firstField(text) == "привязать" {
 			dispatchIrisText(bot, msg, msg.Text)
-		} else if localChat.replies.matches(msg, time.Now()) {
+		} else if mentionAIEnabled && localChat.replies.matches(msg, time.Now()) {
 			localChat.answer(ctx, bot, msg, strings.TrimSpace(chatText(msg)))
 		}
 		return
@@ -63,7 +63,7 @@ func handleMessage(bot *telego.Bot, update telego.Update) {
 	if msg.Text != "" && (handlePendingAdminPanelAction(bot, msg) || handleBridgeUtilityCommand(bot, msg) || dispatchIrisText(bot, msg, msg.Text)) {
 		return
 	}
-	if localChat.replies.matches(msg, time.Now()) {
+	if mentionAIEnabled && localChat.replies.matches(msg, time.Now()) {
 		localChat.answer(ctx, bot, msg, strings.TrimSpace(chatText(msg)))
 		return
 	}

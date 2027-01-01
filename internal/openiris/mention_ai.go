@@ -49,7 +49,10 @@ type mentionChat struct {
 	web            chan struct{}
 }
 
-var localChat = newMentionChat(textEndpoint)
+var (
+	mentionAIEnabled = false
+	localChat        = newMentionChat(textEndpoint)
+)
 
 func newMentionChat(endpoint string) *mentionChat {
 	return &mentionChat{
